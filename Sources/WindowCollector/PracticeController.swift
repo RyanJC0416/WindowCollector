@@ -393,6 +393,9 @@ extension PracticeController: RailSource {
     var isGrouping: Bool { false }
     /// 练习不涉及系统的窗口列表。
     var stageEnabled: Bool { false }
+    var currentGroup: AppGroup { .defaultGroup }
+    var isDetachedWindow: Bool { false }
+    var canManageGroups: Bool { false }
     func reorderNow() {}
 
     func icon(for app: HostedApp) -> NSImage { PracticeApp(rawValue: app.id)?.icon ?? NSImage() }

@@ -3,9 +3,8 @@ import WindowCollectorCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private lazy var controller = StitchController(file: Self.preferencesFile)
-    private lazy var host = HostPanelController(controller: controller, actions: self)
-    private lazy var dialogs = DialogPresenter(controller: controller)
+    private lazy var coordinator = WorkspaceCoordinator(file: Self.preferencesFile)
+    private lazy var dialogs = DialogPresenter(coordinator: coordinator)
     private var statusBar: StatusBarController?
     /// 开场引导进行期间不为空。
     private var practice: PracticeController?
@@ -21,22 +20,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.mainMenu = makeMainMenu()
-        controller.delegate = self
+        coordinator.onChange = { [weak self] in
+            guard let self else { return }
+            self.practice?.update(self.coordinator.preferences)
+            self.dialogs.reload()
+        }
+        coordinator.onNotice = { [weak self] text in
+            self?.statusBar?.showNotice(text)
+        }
+        coordinator.onShowSettings = { [weak self] in
+            self?.showSettings()
+        }
+        coordinator.onChooseApp = { [weak self] controller in
+            self?.dialogs.chooseApp(into: controller)
+        }
         dialogs.onPractice = { [weak self] in self?.replayPractice() }
         watchers.append(NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
-            DispatchQueue.main.async { self?.stitchDidChange() }
+            DispatchQueue.main.async { self?.coordinator.notifyAllChanged() }
         })
         // Ctrl-C 或 `kill` 也走正常退出，保证恢复被隐藏的窗口。
         watchers += [SIGINT, SIGTERM].map(Self.quit(on:))
-        if controller.isFirstRun { introduce() } else { begin() }
+        if coordinator.isFirstRun { introduce() } else { begin() }
     }
 
-    private func begin() {
-        statusBar = StatusBarController(controller: controller) { [weak self] in self?.railShowSettings() }
-        stitchDidChange()
-        controller.start()
-        controller.updates.setAutomatic(controller.preferences.checksForUpdates)
-        controller.usage.setEnabled(controller.preferences.sharesUsage)
+    private func begin(startOrigin: CGPoint? = nil) {
+        statusBar = StatusBarController(coordinator: coordinator) { [weak self] in self?.showSettings() }
+        coordinator.startPrimary(startOrigin: startOrigin)
+    }
+
+    private func showSettings() {
+        if practice == nil { dialogs.showSettings() }
     }
 
     // MARK: - 开场引导
@@ -45,14 +58,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func introduce() {
         let needsTrust = !AX.isTrusted
         let practice = PracticeController(
-            preferences: controller.preferences, isReplay: false,
+            preferences: coordinator.preferences, isReplay: false,
             ending: (needsTrust ? "打开权限，开始使用" : "开始使用", { [weak self] in
                 guard let self, let practice = self.practice else { return }
                 self.practice = nil
-                self.controller.finishFirstRun()
-                // 真实的底板出现在同一个位置，看起来是同一个窗口。
-                self.host.startOrigin = practice.panel.frame.origin
-                self.begin()
+                self.coordinator.finishFirstRun()
+                let origin = practice.panel.frame.origin
+                self.begin(startOrigin: origin)
                 practice.close()
                 if needsTrust { AX.openTrustSettings() }
             })
@@ -66,12 +78,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard practice == nil else { return }
         dialogs.close(returningFocus: false)
         let practice = PracticeController(
-            preferences: controller.preferences, isReplay: true,
+            preferences: coordinator.preferences, isReplay: true,
             ending: ("完成", { [weak self] in
                 guard let self, let practice = self.practice else { return }
                 self.practice = nil
                 practice.close()
-                self.controller.returnFocus()
+                self.coordinator.returnFocus()
             })
         )
         self.practice = practice
@@ -81,26 +93,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         if let practice { return practice.showWindow() }
-        // 系统隐藏其他应用时也会激活底板，只有明确的重新打开请求才能恢复窗口。
-        controller.reorder()
+        coordinator.reorderAll()
     }
 
     func applicationDidResignActive(_ notification: Notification) { practice?.showHint() }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if let practice { practice.showWindow() } else if !dialogs.isPresenting { controller.showMain() }
+        if let practice { practice.showWindow() } else if !dialogs.isPresenting { coordinator.showMain() }
         return false
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
         practice?.screensChanged()
-        controller.screensChanged()
+        coordinator.screensChanged()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        // 首次练习还没结束时不能写配置，否则下次不再出现。
         guard statusBar != nil else { return }
-        controller.shutdown()
+        coordinator.shutdown()
     }
 
     private static func quit(on number: Int32) -> Any {
@@ -114,7 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 没有编辑菜单时，文本框无法使用复制、粘贴等快捷键。
     private func makeMainMenu() -> NSMenu {
         let app = NSMenu()
-        app.addItem(ActionItem("设置…", key: ",") { [weak self] in self?.railShowSettings() })
+        app.addItem(ActionItem("设置…", key: ",") { [weak self] in self?.showSettings() })
         app.addItem(.separator())
         app.addItem(withTitle: "退出 WindowCollector", action: #selector(NSApplication.terminate), keyEquivalent: "q")
         let edit = NSMenu(title: "编辑")
@@ -131,40 +141,4 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return main
     }
-}
-
-extension AppDelegate: StitchControllerDelegate {
-    func stitchDidChange() {
-        practice?.update(controller.preferences)
-        host.reload()
-        dialogs.reload()
-    }
-
-    func stitchApplyHost(mode: HostMode, frame: CGRect?, dragging: Bool) {
-        host.apply(mode: mode, frame: frame, dragging: dragging)
-    }
-
-    func stitchOrderHost(below windowNumber: Int) {
-        host.order(below: windowNumber)
-    }
-
-    var stitchPanel: NSPanel { host.panel }
-    var stitchRail: RailView { host.rail }
-
-    func stitchSetGrouped(_ grouped: Bool) {
-        host.setGrouped(grouped)
-    }
-
-    func stitchShowNotice(_ text: String) {
-        statusBar?.showNotice(text)
-    }
-}
-
-extension AppDelegate: RailViewDelegate {
-    func railShowApps() { host.showAddPanel { [weak self] in self?.dialogs.chooseApp() } }
-    func railShowSettings() {
-        // 练习时先不打开设置，窗口会叠在一起。
-        if practice == nil { dialogs.showSettings() }
-    }
-    func railShowUpdate() { host.showUpdate() }
 }

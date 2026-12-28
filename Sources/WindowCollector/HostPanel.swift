@@ -22,7 +22,9 @@ final class HostPanel: NSPanel {
         }
         // 绝不将 level 降到 normal - 1：否则底板会掉到同屏 Excel/P4V 等其他普通窗口后面导致侧栏瞬间消失。
         // 依靠 PlateView.preventWindowOrdering() 与 BackplateView 常驻中心镂空保证既不闪盖当前应用、也不掉到别的应用后面。
-        if event.type == .leftMouseDown, isBacking(), contentView?.hitTest(event.locationInWindow) is RailCell {
+        if event.type == .leftMouseDown, isBacking(),
+           let hit = contentView?.hitTest(event.locationInWindow),
+           hit is RailCell || hit is GroupBadgeView {
             isPressingCell = true
             super.sendEvent(event)
             return
@@ -141,14 +143,51 @@ final class HostPanelController {
         }
     }
 
+    enum GroupPanelMode { case list, create, editCurrent }
+
+    /// 从顶部组徽章长出分组管理抽屉（切换、拖出独立窗口、新建/编辑/删除）。
+    func showGroupPanel(initialMode: GroupPanelMode = .list) {
+        guard let coordinator = controller.coordinator else { return }
+        present(hiding: nil) { [rail, controller, panel, coordinator] onClose in
+            let opened = GroupPanel(
+                host: panel.frame,
+                groups: coordinator.groups,
+                currentGroupID: controller.groupID,
+                openElsewhereIDs: coordinator.openGroupIDs(excluding: controller),
+                palette: .current(controller.preferences.theme),
+                button: { rail.groupBadge.badgeCenterInScreen },
+                actions: GroupPanel.Actions(
+                    onSelect: { coordinator.selectGroup($0, in: controller) },
+                    onDetach: { coordinator.detachGroup($0, from: controller, at: $1) },
+                    onCloseDetached: { coordinator.closeDetachedGroup($0, switchInto: controller) },
+                    onCreate: { coordinator.createGroup(name: $0, symbol: $1, colorHex: $2, in: controller) },
+                    onUpdate: { coordinator.updateGroup(id: $0, name: $1, symbol: $2, colorHex: $3) },
+                    onDelete: { coordinator.deleteGroup(id: $0) }
+                ),
+                onClose: onClose
+            )
+            switch initialMode {
+            case .list: break
+            case .create: opened.openCreator()
+            case .editCurrent: opened.openEditorForCurrentGroup()
+            }
+            return opened
+        }
+    }
+
     private func present(from cell: RailCell, make: (_ onClose: @escaping () -> Void) -> GrowthPanel) {
+        present(hiding: cell, make: make)
+    }
+
+    private func present(hiding cell: RailCell?, make: (_ onClose: @escaping () -> Void) -> GrowthPanel) {
         guard growth == nil, panel.isVisible, !controller.isGrouping else { return }
         rail.nameTag.hide()
         let opened = make { [weak self] in
-            self?.rail.setHidden(false, cell)
+            if let cell { self?.rail.setHidden(false, cell) }
+            else { self?.rail.groupBadge.alphaValue = 1 }
             self?.growth = nil
             self?.controller.onEscape = nil
-            // 若是按 Esc/× 取消搜索面板且本应用仍处前台，顺手把焦点还给当前拼接的应用。
+            // 若是按 Esc/× 取消搜索或分组面板且本应用仍处前台，顺手把焦点还给当前拼接的应用。
             if NSApp.isActive {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.growth == nil, NSApp.isActive else { return }
@@ -159,7 +198,8 @@ final class HostPanelController {
         growth = opened
         controller.onEscape = { [weak opened] in opened?.close() }
         opened.open()
-        rail.setHidden(true, cell)
+        if let cell { rail.setHidden(true, cell) }
+        else { rail.groupBadge.alphaValue = 0 }
     }
 
     /// 拼接态下始终将应用窗口所在区域镂空，即便系统短暂重排窗口层级也绝不会闪盖目标应用。
@@ -390,10 +430,15 @@ final class WelcomeView: PlateView {
             heading.stringValue = "需要辅助功能权限"
             detail.stringValue = "WindowCollector 用它移动和切换你加入的应用窗口。不读取窗口里的内容，也不需要屏幕录制权限。授权后会自动继续。"
             button.title = "打开系统设置"
+        } else if controller.apps.isEmpty {
+            symbol = controller.currentGroup.symbol
+            heading.stringValue = "「\(controller.currentGroup.name)」还没有应用"
+            detail.stringValue = "点击下方或左侧「+」加入应用，切换后窗口位置和大小自动对齐。点侧栏顶部徽章可以新建或切换其他分组。"
+            button.title = "添加应用"
         } else {
-            symbol = "macwindow.on.rectangle"
-            heading.stringValue = "把常用的应用放进一个窗口"
-            detail.stringValue = "加入的应用会显示在左侧栏，点一下就切换，窗口位置和大小保持不变。应用本身不受影响，Dock 图标也照常使用。"
+            symbol = controller.currentGroup.symbol
+            heading.stringValue = "「\(controller.currentGroup.name)」暂无运行中的窗口"
+            detail.stringValue = "点击左侧任意应用图标即可直接启动并切换过来，或点「+」继续加入新应用。"
             button.title = "添加应用"
         }
         icon.image = .symbol(symbol, size: 34, color: palette.accent)

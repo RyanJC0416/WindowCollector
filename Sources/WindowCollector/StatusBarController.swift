@@ -4,12 +4,12 @@ import WindowCollectorCore
 @MainActor
 final class StatusBarController: NSObject, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private let controller: StitchController
+    private let coordinator: WorkspaceCoordinator
     private let showSettings: () -> Void
     private var notice: NSPopover?
 
-    init(controller: StitchController, showSettings: @escaping () -> Void) {
-        self.controller = controller
+    init(coordinator: WorkspaceCoordinator, showSettings: @escaping () -> Void) {
+        self.coordinator = coordinator
         self.showSettings = showSettings
         super.init()
         statusItem.button?.image = Self.icon
@@ -37,21 +37,43 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        menu.addItem(ActionItem("显示 WindowCollector") { [controller] in controller.showMain() })
+        menu.addItem(ActionItem("显示 WindowCollector") { [coordinator] in coordinator.showMain() })
+
+        // 分组快捷子菜单
+        let groupMenu = NSMenu()
+        let activeController = coordinator.activeController
+        let activeGroupID = activeController?.groupID
+        let openElsewhere = activeController.map { coordinator.openGroupIDs(excluding: $0) } ?? []
+        for group in coordinator.groups {
+            let suffix = openElsewhere.contains(group.id) ? "（独立窗口）" : ""
+            groupMenu.addItem(ActionItem("\(group.name)\(suffix)", isOn: group.id == activeGroupID) { [coordinator] in
+                guard let target = coordinator.activeController else { return }
+                coordinator.selectGroup(group.id, in: target)
+            })
+        }
+        groupMenu.addItem(.separator())
+        groupMenu.addItem(ActionItem("新建分组…") { [coordinator] in
+            guard let host = coordinator.sessions.first(where: { $0.controller === coordinator.activeController })?.host else { return }
+            host.showGroupPanel(initialMode: .create)
+        })
+        let groupItem = NSMenuItem(title: "分组", action: nil, keyEquivalent: "")
+        groupItem.submenu = groupMenu
+        menu.addItem(groupItem)
+
         menu.addItem(.separator())
 
         let themes = NSMenu()
         for theme in Theme.allCases {
-            themes.addItem(ActionItem(theme.title, isOn: controller.preferences.theme == theme) { [controller] in
-                controller.setTheme(theme)
+            themes.addItem(ActionItem(theme.title, isOn: coordinator.preferences.theme == theme) { [coordinator] in
+                coordinator.setTheme(theme)
             })
         }
         let themeItem = NSMenuItem(title: "外观", action: nil, keyEquivalent: "")
         themeItem.submenu = themes
         menu.addItem(themeItem)
         menu.addItem(ActionItem("设置…") { [showSettings] in showSettings() })
-        if let release = controller.updates.available {
-            menu.addItem(ActionItem("更新到 \(release.version) 并重启") { [controller] in controller.updates.install() })
+        if let release = coordinator.updates.available {
+            menu.addItem(ActionItem("更新到 \(release.version) 并重启") { [coordinator] in coordinator.updates.install() })
         }
         menu.addItem(.separator())
         menu.addItem(ActionItem("退出 WindowCollector") { NSApp.terminate(nil) })

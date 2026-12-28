@@ -1,7 +1,6 @@
 import AppKit
 import ApplicationServices
 import WindowCollectorCore
-import ServiceManagement
 
 enum HostMode: Equatable {
     /// 贴在应用窗口后面。
@@ -27,33 +26,38 @@ protocol StitchControllerDelegate: AnyObject {
 @MainActor
 final class StitchController {
     weak var delegate: StitchControllerDelegate?
+    weak var coordinator: WorkspaceCoordinator?
+    /// 持有会话适配器，随控制器同寿命。
+    var strongRetainedAdapters: Any?
 
-    private(set) var apps: [HostedApp]
+    private(set) var groupID: String
+    let isDetached: Bool
+
+    private(set) var apps: [HostedApp] = []
     private(set) var activeID: String?
     private(set) var isTrusted = AX.isTrusted
     private(set) var mode: HostMode = .standalone
-    private(set) var preferences: Preferences
 
     /// 本工具不依赖台前调度，始终以统一的多应用聚合切换逻辑工作。
     let stageEnabled = false
     let isGrouping = false
 
-    /// 还没有保存过任何设置，用来决定是否显示开场引导。
-    let isFirstRun: Bool
-    private let file: PreferencesFile
-    private lazy var hotKeys = HotKeys { [weak self] in self?.activate(position: $0) }
-    /// 设置后由本应用接收 Esc，用完必须清空。
+    var currentGroup: AppGroup { coordinator?.group(id: groupID) ?? .defaultGroup }
+    var preferences: Preferences { coordinator?.preferences ?? Preferences() }
+    var updates: UpdateChecker { coordinator?.updates ?? UpdateChecker(onChange: {}) }
+    var activePID: pid_t? { activeID.flatMap { snapshots[$0]?.pid } }
+    var currentHostFrame: NSRect? { delegate?.stitchPanel.frame }
+
     var onEscape: (() -> Void)? {
-        get { hotKeys.onEscape }
-        set { hotKeys.onEscape = newValue }
+        get { coordinator?.onEscape }
+        set { coordinator?.onEscape = newValue }
     }
+
     private let scanQueue = DispatchQueue(label: "windowcollector.scan", qos: .userInitiated)
     private let actionQueue = DispatchQueue(label: "windowcollector.action", qos: .userInteractive)
     private lazy var follow = FollowLoop { [weak self] in self?.handleFollow($0) }
 
     private var snapshots: [String: AppSnapshot] = [:]
-    /// 保留由本应用隐藏的进程快照，退出时统一恢复。
-    private var hiddenByUs: [pid_t: AppSnapshot] = [:]
     /// 当前应用窗口的实际位置。
     private var clientFrame: CGRect?
     /// 切换时沿用的窗口左上角。
@@ -87,12 +91,20 @@ final class StitchController {
     private lazy var mouseMonitor = WindowMouseMonitor(controller: self)
     private var restoreFrame: CGRect?
 
-    init(file: PreferencesFile) {
-        self.file = file
-        // 损坏的文件会在读取时移走，要先判断。
-        isFirstRun = !file.exists
-        preferences = file.read()
-        apps = preferences.hostedApps.map { HostedApp(entry: $0, name: Self.displayName($0.path)) }
+    init(coordinator: WorkspaceCoordinator, groupID: String, isDetached: Bool = false) {
+        self.coordinator = coordinator
+        self.groupID = groupID
+        self.isDetached = isDetached
+        reloadAppsFromGroup()
+    }
+
+    private func reloadAppsFromGroup() {
+        let group = currentGroup
+        apps = group.apps.map { entry in
+            var item = HostedApp(entry: entry, name: Self.displayName(entry.path))
+            item.pid = snapshots[entry.bundleID]?.pid
+            return item
+        }
     }
 
     // MARK: - 状态
@@ -108,8 +120,16 @@ final class StitchController {
 
     // MARK: - 生命周期
 
-    func start() {
-        hotKeys.apply(preferences.shortcuts)
+    func start(initialHostOrigin: CGPoint? = nil) {
+        if let initialHostOrigin {
+            let size = CGSize(
+                width: Metrics.railWidth + (currentGroup.sharedWindowSize?.width ?? Metrics.standaloneContentSize.width),
+                height: (currentGroup.sharedWindowSize?.height ?? Metrics.standaloneContentSize.height) + Metrics.margin * 2
+            )
+            let hostAX = Screens.toAX(CGRect(origin: initialHostOrigin, size: size))
+            sharedOrigin = Metrics.layout.client(in: hostAX).origin
+        }
+
         let center = NSWorkspace.shared.notificationCenter
         let handlers: [(Notification.Name, @MainActor (StitchController, pid_t) -> Void)] = [
             (NSWorkspace.didActivateApplicationNotification, { $0.applicationActivated($1) }),
@@ -143,22 +163,27 @@ final class StitchController {
         scan()
     }
 
-    /// 退出前显示所有由本应用隐藏的应用。
-    func shutdown() {
+    func shutdownSession(unhideGlobal: Bool) {
         cancelSwitch()
         rememberCurrentSize()
         activeID = nil
         scanTimer?.invalidate()
+        scanTimer = nil
         visibilityTimer?.invalidate()
+        visibilityTimer = nil
         observers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
         observers.removeAll()
         if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
         inputMonitor = nil
         mouseMonitor.stop()
         stopFollowing()
-        hiddenByUs.keys.forEach { NSRunningApplication(processIdentifier: $0)?.unhide() }
-        hiddenByUs.removeAll()
-        save()
+        if unhideGlobal {
+            for app in apps {
+                if let pid = snapshots[app.id]?.pid, coordinator?.clearHiddenByUs(pid) != nil {
+                    NSRunningApplication(processIdentifier: pid)?.unhide()
+                }
+            }
+        }
     }
 
     private func cancelSwitch() {
@@ -167,6 +192,74 @@ final class StitchController {
         switchTask = nil
         switchingTargetID = nil
         switchingPreviousPID = nil
+    }
+
+    // MARK: - 分组切换与跨窗口让渡
+
+    /// 原地切换到另一个分组：尽量保持窗口位置不动；若目标分组有运行中应用则直接无缝切过去，否则停留在独立空组面板。
+    func switchToGroup(_ nextGroupID: String) {
+        guard nextGroupID != groupID else { return }
+        rememberCurrentSize()
+        let oldAppIDs = apps.map(\.id)
+        cancelSwitch()
+        stopFollowing()
+
+        // 保留当前窗口左上角作为新分组基准位置。
+        if let currentClient = clientFrame {
+            sharedOrigin = currentClient.origin
+        } else if let hostFrame = delegate?.stitchPanel.frame {
+            sharedOrigin = Metrics.layout.client(in: Screens.toAX(hostFrame)).origin
+        }
+
+        groupID = nextGroupID
+        activeID = nil
+        clientFrame = nil
+        restoreFrame = nil
+        reloadAppsFromGroup()
+
+        let running = AppScanner.runningApps()
+        let runningByID = Dictionary(uniqueKeysWithValues: running.compactMap { app -> (String, NSRunningApplication)? in
+            guard let id = app.bundleIdentifier else { return nil }
+            return (id, app)
+        })
+        for index in apps.indices {
+            apps[index].pid = runningByID[apps[index].id]?.processIdentifier
+        }
+        delegate?.stitchDidChange()
+
+        let protected = coordinator?.protectedPIDs(excluding: self) ?? []
+        let candidate = apps.first { entry in
+            guard let proc = runningByID[entry.id] else { return false }
+            return !protected.contains(proc.processIdentifier)
+        } ?? apps.first { runningByID[$0.id] != nil }
+
+        if let candidate {
+            beginSwitch(to: candidate, preferredWindow: nil, extraHideBundleIDs: oldAppIDs)
+        } else {
+            // 新分组暂无运行中的应用：在原位置切到独立引导卡片，方便用户直接点「+」添加或点淡显图标启动。
+            setMode(.standalone)
+            scan()
+        }
+    }
+
+    /// 当另一个并行分组窗口接管了同一个共享应用时，本窗口优雅让出跟随权（绝不隐藏该应用）。
+    func yieldActiveAppIfMatches(bundleID: String, pid: pid_t) {
+        guard activeID == bundleID || snapshots[bundleID]?.pid == pid else { return }
+        if switchingTargetID == bundleID { cancelSwitch() }
+        guard activeID == bundleID else { return }
+        rememberCurrentSize()
+        stopFollowing()
+        activeID = nil
+        clientFrame = nil
+        let protected = coordinator?.protectedPIDs(excluding: self) ?? []
+        if let next = apps.first(where: { item in
+            item.id != bundleID && canShow(item) && !(snapshots[item.id].map { protected.contains($0.pid) } ?? false)
+        }) {
+            activate(next.id)
+        } else {
+            setMode(.standalone)
+            delegate?.stitchDidChange()
+        }
     }
 
     // MARK: - 扫描
@@ -205,17 +298,18 @@ final class StitchController {
         isScanning = false
         guard scanTimer?.isValid == true else { return }
         let previousWindow = activeID.flatMap { snapshots[$0]?.window }
-        // 保留运行中进程的新快照；若某应用当前处于隐藏态导致新扫描 window 为空，仍保留其 pid 与隐藏前记录。
         var merged: [String: AppSnapshot] = [:]
+        var validByPID: [pid_t: String] = [:]
         for item in found {
-            if item.window == nil, let cached = hiddenByUs[item.pid], cached.bundleID == item.bundleID {
+            validByPID[item.pid] = item.bundleID
+            if item.window == nil, let cached = coordinator?.isHiddenByUs(item.pid), cached.bundleID == item.bundleID {
                 merged[item.bundleID] = AppSnapshot(bundleID: item.bundleID, pid: item.pid, window: cached.window)
             } else {
                 merged[item.bundleID] = item
             }
         }
         snapshots = merged
-        hiddenByUs = hiddenByUs.filter { snapshots[$0.value.bundleID]?.pid == $0.key }
+        coordinator?.pruneHiddenByUs(validBundleIDsByPID: validByPID)
 
         let previous = apps
         for index in apps.indices {
@@ -227,7 +321,6 @@ final class StitchController {
 
         if !isSwitching {
             if let activeID, snapshots[activeID] == nil {
-                // 当前贴合的应用已退出：若用户仍在操作本组则切到下一项，否则安静收起底板。
                 if NSApp.isActive || mode == .stitched {
                     activateFallback()
                 } else {
@@ -237,13 +330,13 @@ final class StitchController {
             } else if let activeID, let window = snapshots[activeID]?.window,
                       NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshots[activeID]?.pid,
                       previousWindow.map({ !CFEqual(window.ref.element, $0.ref.element) }) ?? true {
-                // 原窗口关闭后同应用切到了另一个窗口，平滑接管。
                 alignAndAttach(window, id: activeID, pid: snapshots[activeID]!.pid)
             }
             if isFirst {
+                let protected = coordinator?.protectedPIDs(excluding: self) ?? []
                 let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                let initial = apps.first { snapshots[$0.id]?.pid == frontPID && canShow($0) }
-                    ?? apps.first(where: canShow)
+                let initial = apps.first { snapshots[$0.id]?.pid == frontPID && canShow($0) && !(snapshots[$0.id].map { protected.contains($0.pid) } ?? false) }
+                    ?? apps.first { canShow($0) && !(snapshots[$0.id].map { protected.contains($0.pid) } ?? false) }
                 if let initial { activate(initial.id) }
             } else {
                 reconcileActive()
@@ -261,20 +354,22 @@ final class StitchController {
         activeID = nil
         clientFrame = nil
         stopFollowing()
-        if let next = apps.first(where: canShow) ?? apps.first(where: { $0.pid != nil }) {
+        let protected = coordinator?.protectedPIDs(excluding: self) ?? []
+        if let next = apps.first(where: { item in
+            canShow(item) && !(snapshots[item.id].map { protected.contains($0.pid) } ?? false)
+        }) ?? apps.first(where: { $0.pid != nil && !protected.contains($0.pid!) }) {
             activate(next.id)
         } else {
             setMode(.standalone)
+            delegate?.stitchDidChange()
         }
     }
 
-    /// 运行中且有窗口，或被本应用暂时隐藏的应用均可直接切回。
     private func canShow(_ app: HostedApp) -> Bool {
         guard let snapshot = snapshots[app.id] else { return false }
-        return snapshot.window != nil || hiddenByUs[snapshot.pid] != nil
+        return snapshot.window != nil || coordinator?.isHiddenByUs(snapshot.pid) != nil
     }
 
-    /// 定期核对当前应用是否被最小化、隐藏、进入全屏或移到了其他桌面空间。
     private func reconcileActive() {
         if isDraggingHost, NSEvent.pressedMouseButtons & 1 == 0 { hostDrag = nil }
         guard !isSwitching, !isDraggingWindow else { return }
@@ -287,9 +382,8 @@ final class StitchController {
         if visibilityChecks == 0 { checkVisibility(delays: [0]) }
     }
 
-    // MARK: - 切换（事务式、无台前调度依赖）
+    // MARK: - 切换（事务式、跨窗口安全）
 
-    /// 切换到侧栏中第 `position` 个应用（从 0 开始）。
     func activate(position: Int) {
         guard apps.indices.contains(position) else { return }
         activate(apps[position].id)
@@ -297,6 +391,7 @@ final class StitchController {
 
     func activate(_ id: String) {
         guard let hosted = apps.first(where: { $0.id == id }) else { return }
+        coordinator?.markFocused(self)
         guard isTrusted else {
             setMode(.standalone)
             return
@@ -304,7 +399,6 @@ final class StitchController {
         rememberCurrentSize()
         hostDrag = nil
 
-        // 点击的就是当前已贴合的应用：直接确保它位于前台且底板紧贴在其正下方，绝不消失。
         if id == activeID, !isSwitching,
            let snapshot = snapshots[id], let window = snapshot.window,
            let app = NSRunningApplication(processIdentifier: snapshot.pid),
@@ -324,27 +418,25 @@ final class StitchController {
             return
         }
 
-        beginSwitch(to: hosted, preferredWindow: nil)
+        beginSwitch(to: hosted, preferredWindow: nil, extraHideBundleIDs: [])
     }
 
-    private func beginSwitch(to hosted: HostedApp, preferredWindow: AXRef?) {
+    private func beginSwitch(to hosted: HostedApp, preferredWindow: AXRef?, extraHideBundleIDs: [String]) {
         cancelSwitch()
         let token = switchGeneration
         let id = hosted.id
         switchingTargetID = id
         switchingPreviousPID = activeID.flatMap { snapshots[$0]?.pid }
 
-        // 切换基准：优先沿用当前贴合窗口的实际位置与尺寸。
         let baselineOrigin = clientFrame?.origin ?? sharedOrigin
-        let baselineSize = clientFrame?.size ?? preferences.sharedWindowSize
+        let baselineSize = clientFrame?.size ?? currentGroup.sharedWindowSize
 
         let existingRunning = NSRunningApplication.runningApplications(withBundleIdentifier: id)
             .first { !$0.isTerminated }
         let cachedSnapshot = snapshots[id]
-        let cachedHidden = existingRunning.flatMap { hiddenByUs[$0.processIdentifier] }
+        let cachedHidden = existingRunning.flatMap { coordinator?.isHiddenByUs($0.processIdentifier) }
         let wasRunning = existingRunning != nil
 
-        // 1) 目标已运行且存在可访问窗口时，先在后台尝试预对齐，减少显现瞬间的位移跳动。
         if let running = existingRunning {
             let preWindow = cachedSnapshot?.window ?? cachedHidden?.window
             if let preWindow, let preFrame = computeSharedFrame(fallback: preWindow.frame, origin: baselineOrigin, size: baselineSize) {
@@ -363,8 +455,6 @@ final class StitchController {
             }
         }
 
-        // 2) 先显式解除隐藏，并通过 LaunchServices (activates: true) 激活/重开窗口/启动应用。
-        //    绝对不在此处提前隐藏旧应用，确保任何异常下都不会出现“两头一起消失”。
         if let running = existingRunning {
             if running.isHidden { running.unhide() }
             _ = running.activate(options: [.activateIgnoringOtherApps])
@@ -402,7 +492,7 @@ final class StitchController {
                         } else if freshWindow.isFullScreen {
                             if !app.isActive { _ = app.activate(options: [.activateIgnoringOtherApps]) }
                             self.snapshots[id] = fresh
-                            self.hiddenByUs.removeValue(forKey: pid)
+                            self.coordinator?.clearHiddenByUs(pid)
                             self.activeID = id
                             self.clearSwitchState()
                             self.hideHost()
@@ -432,7 +522,6 @@ final class StitchController {
                                 NSWorkspace.shared.openApplication(at: appURL, configuration: openConfig, completionHandler: nil)
                             }
 
-                            // 最多等待 ~1s 确认目标已真正成为前台，避免在旧应用仍为前台时过早隐藏旧应用。
                             for attempt in 0..<40 {
                                 guard !Task.isCancelled, self.switchGeneration == token else { return }
                                 if app.isActive && !app.isHidden { break }
@@ -456,11 +545,10 @@ final class StitchController {
                                 minimizeButton: freshWindow.minimizeButton,
                                 isSingleStandardWindow: freshWindow.isSingleStandardWindow
                             )
-                            self.commitSwitch(id: id, pid: pid, window: committedWindow, frame: finalFrame)
+                            self.commitSwitch(id: id, pid: pid, window: committedWindow, frame: finalFrame, extraHideBundleIDs: extraHideBundleIDs)
                             return
                         }
                     } else if !nudgedReopen && Date().timeIntervalSince(startedAt) > 0.45 {
-                        // 进程在跑但暂无窗口（例如刚被 ⌘W 关闭），补发一次 openApplication 触发重建主窗。
                         nudgedReopen = true
                         NSWorkspace.shared.openApplication(at: appURL, configuration: openConfig, completionHandler: nil)
                     }
@@ -475,25 +563,25 @@ final class StitchController {
         }
     }
 
-    /// 只有目标应用已确认出现、对齐并绑定到底板后，才隐藏同组其余应用。
-    private func commitSwitch(id: String, pid: pid_t, window: AppWindow, frame: CGRect) {
+    /// 只有目标应用已确认出现、对齐并绑定到底板后，才隐藏本组其余应用（且绝不隐藏其他并行分组窗口正在展示的应用）。
+    private func commitSwitch(id: String, pid: pid_t, window: AppWindow, frame: CGRect, extraHideBundleIDs: [String]) {
         snapshots[id] = AppSnapshot(bundleID: id, pid: pid, window: window)
-        hiddenByUs.removeValue(forKey: pid)
+        coordinator?.clearHiddenByUs(pid)
         activeID = id
         sharedOrigin = frame.origin
-        if preferences.sharedWindowSize == nil {
-            preferences.sharedWindowSize = frame.size
+        if currentGroup.sharedWindowSize == nil {
+            coordinator?.saveGroupWindowSize(frame.size, for: groupID)
         }
         clearSwitchState()
+        coordinator?.notifyAppClaimed(bundleID: id, pid: pid, by: self)
         attachHost(to: window, frame: frame)
         if let number = window.number {
             follow.setWindowNumber(number)
             delegate?.stitchOrderHost(below: number)
         }
         orderHost()
-        // 严格保证：只有目标应用确实已成为系统前台，才隐藏同组其他应用。
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
-            hideOtherHostedApps(except: id)
+            hideOtherHostedApps(except: id, extraBundleIDs: extraHideBundleIDs)
         }
         delegate?.stitchDidChange()
     }
@@ -513,16 +601,17 @@ final class StitchController {
     private func sharedFrame(for window: AppWindow) -> CGRect {
         fitted(CGRect(
             origin: sharedOrigin ?? window.frame.origin,
-            size: preferences.sharedWindowSize ?? window.frame.size
+            size: currentGroup.sharedWindowSize ?? window.frame.size
         ))
     }
 
     private func alignAndAttach(_ window: AppWindow, id: String, pid: pid_t) {
         let target = sharedFrame(for: window)
-        if preferences.sharedWindowSize == nil { preferences.sharedWindowSize = target.size }
+        if currentGroup.sharedWindowSize == nil { coordinator?.saveGroupWindowSize(target.size, for: groupID) }
         sharedOrigin = target.origin
         clientFrame = target
         lastMove = 0
+        coordinator?.notifyAppClaimed(bundleID: id, pid: pid, by: self)
         actionQueue.async {
             if AX.frame(window.ref.element) != target {
                 AX.setFrame(target, of: window.ref.element)
@@ -535,28 +624,28 @@ final class StitchController {
             delegate?.stitchOrderHost(below: number)
         }
         orderHost()
-        hideOtherHostedApps(except: id)
+        hideOtherHostedApps(except: id, extraBundleIDs: [])
     }
 
-    private func hideOtherHostedApps(except activeBundleID: String) {
-        let pids: [pid_t] = apps.compactMap { entry in
-            guard entry.id != activeBundleID else { return nil }
-            if let pid = snapshots[entry.id]?.pid { return pid }
-            return NSRunningApplication.runningApplications(withBundleIdentifier: entry.id)
-                .first { !$0.isTerminated }?.processIdentifier
+    private func hideOtherHostedApps(except activeBundleID: String, extraBundleIDs: [String] = []) {
+        let protected = coordinator?.protectedPIDs(excluding: self) ?? []
+        let candidateIDs = Set(apps.map(\.id)).union(extraBundleIDs).subtracting([activeBundleID])
+        let pids: [pid_t] = candidateIDs.compactMap { bundleID in
+            let pid = snapshots[bundleID]?.pid
+                ?? NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first(where: { !$0.isTerminated })?.processIdentifier
+            guard let pid, !protected.contains(pid) else { return nil }
+            return pid
         }
         hide(pids)
     }
 
-    /// 只恢复由 WindowCollector 主动隐藏的应用，保留用户自行隐藏的状态。
     private func hide(_ pids: [pid_t]) {
         for pid in pids {
             guard let app = NSRunningApplication(processIdentifier: pid),
                   !app.isTerminated, !app.isHidden,
                   let id = app.bundleIdentifier else { continue }
             let snapshot = snapshots[id] ?? AppSnapshot(bundleID: id, pid: pid, window: nil)
-            // hide() 的返回值不可靠，先登记保证退出时一定恢复。
-            hiddenByUs[pid] = snapshot
+            coordinator?.markHiddenByUs(pid, snapshot: snapshot)
             app.hide()
         }
     }
@@ -575,7 +664,6 @@ final class StitchController {
         follow.stop()
     }
 
-    /// 核对当前应用窗口是否真实显示在当前桌面空间，并把底板紧排在其正下方（AX 查询在后台执行，不阻塞主线程）。
     private func checkVisibility(delays: [TimeInterval]) {
         guard let id = activeID, let delay = delays.first else { return }
         visibilityChecks += 1
@@ -624,7 +712,6 @@ final class StitchController {
                     self.follow.setWindowNumber(number)
                     self.delegate?.stitchOrderHost(below: number)
                 } else if remaining.isEmpty, self.mode != .hidden {
-                    // 若目标仍是当前系统前台且未隐藏，不因瞬时枚举抖动隐藏底板，待后续扫描核实。
                     let isFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.pid
                     if !isFront { self.hideHost() }
                 }
@@ -633,7 +720,6 @@ final class StitchController {
         }
     }
 
-    /// 窗口切换带动画，稍后多复核几次保证贴合。
     private func orderHost() {
         checkVisibility(delays: [0, 0.1, 0.25, 0.45])
     }
@@ -641,7 +727,6 @@ final class StitchController {
     private func applicationActivated(_ pid: pid_t) {
         if pid == ProcessInfo.processInfo.processIdentifier { return }
 
-        // 若正在主动切换，只有当用户明确切到另一个普通第三方应用时才取消切换（不因冷启动或辅助进程误取消）。
         if isSwitching {
             let activated = NSRunningApplication(processIdentifier: pid)
             let isTarget = activated?.bundleIdentifier == switchingTargetID
@@ -652,7 +737,6 @@ final class StitchController {
             return
         }
 
-        // 外部切换（例如用户点了 Dock 或 ⌘Tab 切进某个已托管的应用）：同步选中并贴合底板。
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.isSwitching,
                   let front = NSWorkspace.shared.frontmostApplication,
@@ -661,7 +745,12 @@ final class StitchController {
                 self.reconcileActive()
                 return
             }
+            // 若该应用已由另一个并行分组窗口作为当前活跃窗口展示，不抢夺它的控制权。
+            if let protected = self.coordinator?.protectedPIDs(excluding: self), protected.contains(pid), id != self.activeID {
+                return
+            }
             if id == self.activeID, self.snapshots[id]?.window != nil {
+                self.coordinator?.markFocused(self)
                 self.orderHost()
                 self.hideOtherHostedApps(except: id)
                 return
@@ -673,13 +762,12 @@ final class StitchController {
     private func adoptExternalActivation(id: String, pid: pid_t) {
         rememberCurrentSize()
         if let existing = snapshots[id], existing.pid == pid, let window = existing.window, !window.isFullScreen {
-            hiddenByUs.removeValue(forKey: pid)
+            coordinator?.clearHiddenByUs(pid)
             activeID = id
             alignAndAttach(window, id: id, pid: pid)
             delegate?.stitchDidChange()
             return
         }
-        // 之前被隐藏的应用从 Dock/⌘Tab 切回来时，先即时读取鲜活窗口再贴合。
         Task { @MainActor [weak self] in
             guard let self, !self.isSwitching else { return }
             let fresh = await Task.detached(priority: .userInitiated) {
@@ -689,7 +777,7 @@ final class StitchController {
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
                   let window = fresh.window else { return }
             self.snapshots[id] = fresh
-            self.hiddenByUs.removeValue(forKey: pid)
+            self.coordinator?.clearHiddenByUs(pid)
             self.activeID = id
             if window.isFullScreen {
                 self.hideHost()
@@ -701,8 +789,7 @@ final class StitchController {
     }
 
     private func applicationHidden(_ pid: pid_t) {
-        // 切换期间或我们自己隐藏后台应用时，绝不能把正在使用的底板收掉。
-        guard !isSwitching, hiddenByUs[pid] == nil,
+        guard !isSwitching, coordinator?.isHiddenByUs(pid) == nil,
               let activeID, snapshots[activeID]?.pid == pid else { return }
         hideHost()
     }
@@ -727,8 +814,8 @@ final class StitchController {
         delegate?.stitchApplyHost(mode: mode, frame: frame, dragging: dragging)
     }
 
-    /// 点击 Dock 图标或菜单栏「显示 WindowCollector」。
     func showMain() {
+        coordinator?.markFocused(self)
         if let id = activeID ?? (apps.first(where: canShow) ?? apps.first)?.id {
             activate(id)
         } else {
@@ -736,7 +823,6 @@ final class StitchController {
         }
     }
 
-    /// 本应用的设置/选择弹窗关闭后，把焦点还给当前应用。
     func returnFocus() {
         guard !isSwitching, mode == .stitched, let activeID else { return }
         activate(activeID)
@@ -744,7 +830,6 @@ final class StitchController {
 
     func reorder() { orderHost() }
 
-    /// 菜单弹出、松开图标或取消拖动后，同步把底板排回当前应用窗口正下方（纯本地窗口列表查询，零主线程 AX 阻塞）。
     func reorderNow() {
         guard mode == .stitched, !isSwitching, let activeID,
               let snapshot = snapshots[activeID], let window = snapshot.window,
@@ -825,6 +910,7 @@ final class StitchController {
     func beginHostDrag() {
         guard mode == .stitched, !isSwitching, let activeID, followedID == activeID,
               let window = snapshots[activeID]?.window else { return }
+        coordinator?.markFocused(self)
         hostDrag = (window.ref, LatestFrame())
         follow.boost()
     }
@@ -855,8 +941,7 @@ final class StitchController {
               let activeID, let window = snapshots[activeID]?.window,
               !AX.bool(window.ref.element, "AXFullScreen") else { return }
         knownSize = size
-        preferences.sharedWindowSize = size
-        save()
+        coordinator?.saveGroupWindowSize(size, for: groupID)
     }
 
     @discardableResult
@@ -883,8 +968,8 @@ final class StitchController {
 
     // MARK: - 应用列表
 
-    /// 加入并切换到该应用；未运行时会启动它。`opening` 为否时只加入侧栏。
     func add(_ url: URL, dropped: AXRef? = nil, opening: Bool = true, at index: Int? = nil) {
+        coordinator?.markFocused(self)
         guard let bundleID = Bundle(url: url)?.bundleIdentifier else {
             delegate?.stitchShowNotice("无法识别这个应用")
             return
@@ -893,23 +978,23 @@ final class StitchController {
         if dropped != nil, mode == .standalone, let host = dropHost {
             let content = Metrics.layout.client(in: Screens.toAX(host.frame))
             sharedOrigin = content.origin
-            if preferences.sharedWindowSize == nil { preferences.sharedWindowSize = content.size }
+            if currentGroup.sharedWindowSize == nil { coordinator?.saveGroupWindowSize(content.size, for: groupID) }
         }
         if !apps.contains(where: { $0.id == bundleID }) {
             let entry = HostedAppEntry(bundleID: bundleID, path: url.path)
             let app = HostedApp(entry: entry, name: Self.displayName(url.path))
             apps.insert(app, at: min(index ?? apps.count, apps.count))
-            save()
+            persistApps()
             delegate?.stitchDidChange()
         }
         guard opening else { return }
         if let hosted = apps.first(where: { $0.id == bundleID }) {
-            beginSwitch(to: hosted, preferredWindow: dropped)
+            beginSwitch(to: hosted, preferredWindow: dropped, extraHideBundleIDs: [])
         }
     }
 
-    /// 长按拖出侧栏放到桌面：移出侧栏并在落点恢复显示，同时保持其余托管应用与侧栏稳定。
     func releaseToDesktop(_ id: String, at point: CGPoint) {
+        coordinator?.markFocused(self)
         let wasActive = activeID == id
         if wasActive {
             rememberCurrentSize()
@@ -922,13 +1007,12 @@ final class StitchController {
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: id).first { !$0.isTerminated }
         let cached = snapshots.removeValue(forKey: id)
         if let pid = running?.processIdentifier ?? cached?.pid {
-            hiddenByUs.removeValue(forKey: pid)
+            coordinator?.clearHiddenByUs(pid)
         }
         apps.removeAll { $0.id == id }
-        save()
+        persistApps()
         delegate?.stitchDidChange()
 
-        // 1) 在桌面的松手位置恢复被拖出的应用窗口
         if let running {
             running.unhide()
             if let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.main {
@@ -959,7 +1043,6 @@ final class StitchController {
             }
         }
 
-        // 2) 如果移出的是当前窗口，用可靠的切换流程切到下一个可用应用；否则保持当前窗口不动。
         if wasActive {
             activateFallback()
         } else {
@@ -967,16 +1050,16 @@ final class StitchController {
         }
     }
 
-    /// 立即从侧栏移出（不退出应用，不依赖台前调度）。
     func remove(_ id: String) {
+        coordinator?.markFocused(self)
         if switchingTargetID == id { cancelSwitch() }
         apps.removeAll { $0.id == id }
         let pid = snapshots.removeValue(forKey: id)?.pid
             ?? NSRunningApplication.runningApplications(withBundleIdentifier: id).first(where: { !$0.isTerminated })?.processIdentifier
-        if let pid, hiddenByUs.removeValue(forKey: pid) != nil {
+        if let pid, coordinator?.clearHiddenByUs(pid) != nil {
             NSRunningApplication(processIdentifier: pid)?.unhide()
         }
-        save()
+        persistApps()
         if activeID == id {
             activateFallback()
         } else {
@@ -987,97 +1070,12 @@ final class StitchController {
 
     func move(_ id: String, to index: Int) {
         apps.move(id: id, to: index)
-        save()
+        persistApps()
         delegate?.stitchDidChange()
     }
 
-    // MARK: - 设置
-
-    private(set) lazy var updates = UpdateChecker { [weak self] in self?.updatesChanged() }
-
-    func setChecksForUpdates(_ enabled: Bool) {
-        preferences.checksForUpdates = enabled
-        save()
-        updates.setAutomatic(enabled)
-        delegate?.stitchDidChange()
-    }
-
-    private(set) lazy var usage = UsageReporter(
-        load: { [weak self] in self?.preferences.usagePing },
-        save: { [weak self] ping in
-            self?.preferences.usagePing = ping
-            self?.save()
-        }
-    )
-
-    /// 关闭时一并删除当天的标识。
-    func setSharesUsage(_ enabled: Bool) {
-        preferences.sharesUsage = enabled
-        if !enabled { preferences.usagePing = nil }
-        save()
-        usage.setEnabled(enabled)
-        delegate?.stitchDidChange()
-    }
-
-    private func updatesChanged() {
-        delegate?.stitchDidChange()
-        if let problem = updates.problem, case .available = updates.state { delegate?.stitchShowNotice(problem) }
-    }
-
-    func setTheme(_ theme: Theme) {
-        preferences.theme = theme
-        save()
-        delegate?.stitchDidChange()
-    }
-
-    /// 修改侧栏第 `position` 个位置的快捷键，`nil` 表示清除。不能使用时返回原因，并保持原样。
-    func setShortcut(_ shortcut: Shortcut?, at position: Int) -> String? {
-        if let shortcut {
-            switch shortcut.problem {
-            case .needsModifier: return "需搭配 ⌘ ⌥ 或 ⌃"
-            case .commonCommand: return "通用操作，不能占用"
-            case nil: break
-            }
-            if let other = preferences.shortcuts.position(using: shortcut, except: position) { return "与第 \(other + 1) 个重复" }
-            guard HotKeys.isAvailable(shortcut) else { return "系统已占用" }
-        }
-        preferences.shortcuts.set(shortcut, at: position)
-        save()
-        hotKeys.apply(preferences.shortcuts)
-        return nil
-    }
-
-    func resetShortcuts() {
-        preferences.shortcuts = .standard
-        save()
-        hotKeys.apply(preferences.shortcuts)
-    }
-
-    /// 录制快捷键期间，已有的快捷键暂时失效。
-    func setRecordingShortcut(_ isRecording: Bool) {
-        if isRecording { hotKeys.suspend() } else { hotKeys.resume() }
-    }
-
-    var opensAtLogin: Bool { SMAppService.mainApp.status == .enabled }
-
-    func setOpensAtLogin(_ enabled: Bool) throws {
-        if enabled {
-            try SMAppService.mainApp.register()
-        } else {
-            try SMAppService.mainApp.unregister()
-        }
-    }
-
-    /// 看完或跳过开场引导后写入配置文件，之后不再出现。
-    func finishFirstRun() { save() }
-
-    private func save() {
-        preferences.hostedApps = apps.map(\.entry)
-        do {
-            try file.write(preferences)
-        } catch {
-            delegate?.stitchShowNotice("设置保存失败：\(error.localizedDescription)")
-        }
+    private func persistApps() {
+        coordinator?.saveGroupApps(apps.map(\.entry), for: groupID)
     }
 }
 
@@ -1093,7 +1091,6 @@ enum Screens {
         rect.flipped(primaryHeight: primaryHeight)
     }
 
-    /// 与窗口重叠面积最大的屏幕；完全在屏幕外时取主屏。
     static func visibleAXFrame(containing rect: CGRect) -> CGRect {
         func overlap(_ screen: NSScreen) -> CGFloat {
             let area = toAX(screen.frame).intersection(rect)

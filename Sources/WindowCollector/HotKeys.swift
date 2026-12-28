@@ -10,9 +10,12 @@ final class HotKeys {
     private static let signature: OSType = 0x5743_4F4C // "WCOL"
 
     private let onPress: (Int) -> Void
+    private let onCycleGroup: ((Int) -> Void)?
     private var table = ShortcutTable.standard
     private var registered: [EventHotKeyRef] = []
     private static let escapeID = 100
+    private static let prevGroupID = 101
+    private static let nextGroupID = 102
     private var escape: EventHotKeyRef?
     /// 设置期间由本应用接收 Esc。面板不取得键盘焦点，用这个方式关闭才不会影响正在使用的应用。
     var onEscape: (() -> Void)? {
@@ -28,8 +31,9 @@ final class HotKeys {
     }
 
     /// `onPress` 收到从 0 开始的位置。系统的回调一直持有本对象的地址，因此它应与应用同寿命。
-    init(onPress: @escaping (Int) -> Void) {
+    init(onPress: @escaping (Int) -> Void, onCycleGroup: ((Int) -> Void)? = nil) {
         self.onPress = onPress
+        self.onCycleGroup = onCycleGroup
         var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
             var key = EventHotKeyID()
@@ -41,7 +45,12 @@ final class HotKeys {
             let position = Int(key.id)
             MainActor.assumeIsolated {
                 let keys = Unmanaged<HotKeys>.fromOpaque(context).takeUnretainedValue()
-                if position == HotKeys.escapeID { keys.onEscape?() } else { keys.onPress(position) }
+                switch position {
+                case HotKeys.escapeID: keys.onEscape?()
+                case HotKeys.prevGroupID: keys.onCycleGroup?(-1)
+                case HotKeys.nextGroupID: keys.onCycleGroup?(1)
+                default: keys.onPress(position)
+                }
             }
             return noErr
         }, 1, &pressed, Unmanaged.passUnretained(self).toOpaque(), nil)
@@ -62,6 +71,13 @@ final class HotKeys {
         suspend()
         for (position, shortcut) in table.slots.enumerated() {
             if let shortcut { registered += Self.register(shortcut, position: position) ?? [] }
+        }
+        if onCycleGroup != nil {
+            let cycleMods: Shortcut.Modifiers = [.command, .option]
+            let prev = Shortcut(keyCode: kVK_ANSI_LeftBracket, modifiers: cycleMods)
+            let next = Shortcut(keyCode: kVK_ANSI_RightBracket, modifiers: cycleMods)
+            if let refs = Self.register(prev, position: Self.prevGroupID) { registered += refs }
+            if let refs = Self.register(next, position: Self.nextGroupID) { registered += refs }
         }
     }
 

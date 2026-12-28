@@ -376,6 +376,19 @@ protocol RailViewDelegate: AnyObject {
     func railShowApps()
     func railShowSettings()
     func railShowUpdate()
+    func railShowGroups()
+    func railShowGroupCreator()
+    func railEditCurrentGroup()
+    func railCycleGroup(delta: Int)
+    func railCloseDetachedWindow()
+}
+
+extension RailViewDelegate {
+    func railShowGroups() {}
+    func railShowGroupCreator() {}
+    func railEditCurrentGroup() {}
+    func railCycleGroup(delta: Int) {}
+    func railCloseDetachedWindow() {}
 }
 
 /// 发现新版本后出现在设置按钮上方。圆圈在更新时变成进度。
@@ -480,6 +493,9 @@ protocol RailSource: AnyObject {
     var stageEnabled: Bool { get }
     var preferences: Preferences { get }
     var updates: UpdateChecker { get }
+    var currentGroup: AppGroup { get }
+    var isDetachedWindow: Bool { get }
+    var canManageGroups: Bool { get }
     func icon(for app: HostedApp) -> NSImage
     func add(_ url: URL, opening: Bool)
     func activate(_ id: String)
@@ -490,6 +506,8 @@ protocol RailSource: AnyObject {
 }
 
 extension StitchController: RailSource {
+    var isDetachedWindow: Bool { isDetached }
+    var canManageGroups: Bool { true }
     func add(_ url: URL, opening: Bool) { add(url, dropped: nil, opening: opening, at: nil) }
 }
 
@@ -506,6 +524,7 @@ final class RailView: PlateView {
     private var springs: [ObjectIdentifier: Spring] = [:]
     private lazy var clock = FrameClock(view: self) { [weak self] in self?.advance(by: $0) }
     private let logo = LogoView()
+    let groupBadge = GroupBadgeView()
     let add = IconCell(symbol: "plus", title: "添加应用", isDashed: true)
     private let settings = IconCell(symbol: "gearshape", title: "设置")
     let update = UpdateCell()
@@ -519,8 +538,21 @@ final class RailView: PlateView {
         scroll.verticalScrollElasticity = .none
         scroll.documentView = list
         list.addSubview(add)
-        [logo, scroll, update, settings].forEach(addSubview)
+        [logo, groupBadge, scroll, update, settings].forEach(addSubview)
         [add, update, settings].forEach(showName)
+        logo.isHidden = controller.canManageGroups
+        groupBadge.isHidden = !controller.canManageGroups
+        groupBadge.onClick = { [weak self] in self?.delegate?.railShowGroups() }
+        groupBadge.onCycle = { [weak self] delta in self?.delegate?.railCycleGroup(delta: delta) }
+        groupBadge.makeMenu = { [weak self] in self?.groupContextMenu() ?? NSMenu() }
+        groupBadge.onHover = { [weak self] badge, isHovering in
+            guard let self else { return }
+            if isHovering, self.drag == nil, self.showsNames {
+                self.nameTag.show("分组：\(badge.group.name)（滚轮切换）", for: badge, palette: self.palette)
+            } else {
+                self.nameTag.hide(for: badge)
+            }
+        }
         update.isHidden = true
         update.onClick = { [weak self] in self?.delegate?.railShowUpdate() }
 
@@ -534,7 +566,19 @@ final class RailView: PlateView {
     /// 列表里没有应用的区域也算空白处，可以拖动窗口。
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
-        return hit is RailCell ? hit : self
+        return (hit is RailCell || hit is GroupBadgeView) ? hit : self
+    }
+
+    private func groupContextMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(ActionItem("切换或拆分分组…") { [weak self] in self?.delegate?.railShowGroups() })
+        menu.addItem(ActionItem("新建分组…") { [weak self] in self?.delegate?.railShowGroupCreator() })
+        menu.addItem(ActionItem("编辑当前分组…") { [weak self] in self?.delegate?.railEditCurrentGroup() })
+        if controller.isDetachedWindow {
+            menu.addItem(.separator())
+            menu.addItem(ActionItem("关闭此独立分组窗口") { [weak self] in self?.delegate?.railCloseDetachedWindow() })
+        }
+        return menu
     }
 
     override func scrollWheel(with event: NSEvent) { scroll.scrollWheel(with: event) }
@@ -583,6 +627,9 @@ final class RailView: PlateView {
         reloadUpdate()
         [add, settings].forEach { $0.apply(palette) }
         logo.palette = palette
+        groupBadge.palette = palette
+        groupBadge.group = controller.currentGroup
+        groupBadge.isDetachedWindow = controller.isDetachedWindow
 
         var reusable = Dictionary(uniqueKeysWithValues: cells.map { ($0.app.id, $0) })
         let known = cells.count
@@ -690,10 +737,11 @@ final class RailView: PlateView {
         let width = bounds.width
         let button: CGFloat = 52
         logo.frame = NSRect(x: 0, y: 14, width: width, height: 50)
+        groupBadge.frame = NSRect(x: 0, y: 12, width: width, height: 56)
         settings.frame = NSRect(x: 0, y: bounds.height - button - 6, width: width, height: button)
         update.frame = settings.frame.offsetBy(dx: 0, dy: -button)
         let bottom = update.isHidden ? settings.frame.minY : update.frame.minY
-        let top = logo.frame.maxY - 9
+        let top = (controller.canManageGroups ? groupBadge.frame.maxY : logo.frame.maxY) - 9
         scroll.frame = NSRect(x: 0, y: top, width: width, height: max(0, bottom - top - 4))
         layoutCells()
     }
