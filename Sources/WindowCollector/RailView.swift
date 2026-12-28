@@ -103,7 +103,13 @@ class RailCell: PlateView {
 
     // MARK: - 点击
 
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+        isPressed = true
+    }
+
     override func mouseUp(with event: NSEvent) {
+        isPressed = false
         if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
     }
 

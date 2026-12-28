@@ -52,7 +52,16 @@ iconutil --convert icns --output "$staged/Contents/Resources/AppIcon.icns" "$ico
 xattr -cr "$staged"
 
 step "签名"
-codesign --sign "${SIGN_IDENTITY:--}" --force "$staged"
+identity="${SIGN_IDENTITY:-}"
+if [[ -z "$identity" ]]; then
+  if security find-identity -p codesigning 2>/dev/null | grep -q '"WindowCollector Dev"'; then
+    identity="WindowCollector Dev"
+  else
+    identity="-"
+  fi
+fi
+echo "使用签名身份：$identity"
+codesign --sign "$identity" --force "$staged"
 codesign --verify --strict --verbose "$staged"
 
 step "打包"

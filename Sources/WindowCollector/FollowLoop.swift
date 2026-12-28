@@ -15,6 +15,8 @@ final class FollowLoop: @unchecked Sendable {
     private static let activeInterval = 1.0 / 120
     private static let idleInterval = 0.2
     private static let settleDelay: TimeInterval = 0.35
+    /// 容忍偶发 AX 跨进程超时，连续丢失多次才判定窗口已关闭。
+    private static let maxMissedFrames = 3
 
     private let queue = DispatchQueue(label: "windowcollector.follow", qos: .userInteractive)
     private let onEvent: @MainActor (Event) -> Void
@@ -33,6 +35,7 @@ final class FollowLoop: @unchecked Sendable {
     private var isFast = false
     private var needsSettle = false
     private var isTranslating = false
+    private var missedFrames = 0
     private var windowNumber: CGWindowID? {
         didSet {
             if oldValue != windowNumber { WindowMotion.observe(windowNumber, signal: motion) }
@@ -57,6 +60,7 @@ final class FollowLoop: @unchecked Sendable {
             lastFrame = nil
             needsSettle = false
             isTranslating = false
+            missedFrames = 0
             windowNumber = nil
             schedule(fast: true)
             fastUntil = now + 0.5
@@ -125,6 +129,8 @@ final class FollowLoop: @unchecked Sendable {
         let translation = buttons & 1 != 0 ? systemFrame() : nil
         if motionOnly, translation == nil { return }
         guard let frame = translation ?? AX.frame(target) else {
+            missedFrames += 1
+            guard missedFrames >= Self.maxMissedFrames else { return }
             emit(.lost)
             self.target = nil
             windowNumber = nil
@@ -132,6 +138,7 @@ final class FollowLoop: @unchecked Sendable {
             timer = nil
             return
         }
+        missedFrames = 0
         // 松手时即使坐标相同，也要让 AppKit 接管底板的最终位置。
         if frame != lastFrame || (isTranslating && translation == nil) {
             isTranslating = translation != nil

@@ -280,9 +280,7 @@ final class StitchController {
         guard !isSwitching, !isDraggingWindow else { return }
         guard let activeID, let snapshot = snapshots[activeID] else { return }
         guard let app = NSRunningApplication(processIdentifier: snapshot.pid), !app.isTerminated, !app.isHidden,
-              let window = snapshot.window,
-              !AX.bool(window.ref.element, kAXMinimizedAttribute),
-              !AX.bool(window.ref.element, "AXFullScreen") else {
+              snapshot.window != nil else {
             if mode == .stitched { hideHost() }
             return
         }
@@ -310,16 +308,14 @@ final class StitchController {
         if id == activeID, !isSwitching,
            let snapshot = snapshots[id], let window = snapshot.window,
            let app = NSRunningApplication(processIdentifier: snapshot.pid),
-           !app.isTerminated, !app.isHidden,
-           !AX.bool(window.ref.element, kAXMinimizedAttribute),
-           !AX.bool(window.ref.element, "AXFullScreen") {
-            let frame = AX.frame(window.ref.element) ?? window.frame
+           !app.isTerminated, !app.isHidden, !window.isMinimized, !window.isFullScreen {
+            let frame = clientFrame ?? window.frame
             if !app.isActive {
                 _ = app.activate(options: [.activateIgnoringOtherApps])
             }
             actionQueue.async { AX.raise(window.ref.element) }
             attachHost(to: window, frame: frame)
-            if let number = AX.windowID(window.ref.element) ?? window.number {
+            if let number = window.number {
                 follow.setWindowNumber(number)
                 delegate?.stitchOrderHost(below: number)
             }
@@ -579,7 +575,7 @@ final class StitchController {
         follow.stop()
     }
 
-    /// 核对当前应用窗口是否真实显示在当前桌面空间，并把底板紧排在其正下方。
+    /// 核对当前应用窗口是否真实显示在当前桌面空间，并把底板紧排在其正下方（AX 查询在后台执行，不阻塞主线程）。
     private func checkVisibility(delays: [TimeInterval]) {
         guard let id = activeID, let delay = delays.first else { return }
         visibilityChecks += 1
@@ -593,23 +589,47 @@ final class StitchController {
                 return
             }
             guard let app = NSRunningApplication(processIdentifier: snapshot.pid),
-                  !app.isTerminated, !app.isHidden,
-                  !AX.bool(window.ref.element, kAXMinimizedAttribute),
-                  !AX.bool(window.ref.element, "AXFullScreen") else {
+                  !app.isTerminated, !app.isHidden else {
                 if self.mode == .stitched { self.hideHost() }
                 return
             }
-            guard let frame = AX.frame(window.ref.element), let host = self.delegate?.stitchPanel else { return }
-            let winID = AX.windowID(window.ref.element) ?? window.number
-            let shown = StageGrouper.presentation(pid: snapshot.pid, windowID: winID, frame: frame, host: host)
-            if let number = shown.client {
-                if self.mode != .stitched || self.followedID != id { self.attachHost(to: window, frame: frame) }
-                self.follow.setWindowNumber(number)
-                self.delegate?.stitchOrderHost(below: number)
-            } else if delays.count == 1, self.mode != .hidden {
-                self.hideHost()
+            let ref = window.ref
+            let fallbackNumber = window.number
+            let remaining = Array(delays.dropFirst())
+            Task { @MainActor [weak self] in
+                let probed = await Task.detached(priority: .userInitiated) { () -> (frame: CGRect?, minimized: Bool, fullScreen: Bool, winID: Int?) in
+                    let el = ref.element
+                    return (
+                        AX.frame(el),
+                        AX.bool(el, kAXMinimizedAttribute),
+                        AX.bool(el, "AXFullScreen"),
+                        AX.windowID(el) ?? fallbackNumber
+                    )
+                }.value
+                guard let self, !self.isSwitching, self.activeID == id,
+                      let currentSnap = self.snapshots[id], currentSnap.pid == snapshot.pid,
+                      let currentWindow = currentSnap.window,
+                      let host = self.delegate?.stitchPanel else { return }
+                guard !probed.minimized, !probed.fullScreen else {
+                    if self.mode == .stitched { self.hideHost() }
+                    return
+                }
+                guard let frame = probed.frame else {
+                    if !remaining.isEmpty { self.checkVisibility(delays: remaining) }
+                    return
+                }
+                let shown = StageGrouper.presentation(pid: snapshot.pid, windowID: probed.winID, frame: frame, host: host)
+                if let number = shown.client {
+                    if self.mode != .stitched || self.followedID != id { self.attachHost(to: currentWindow, frame: frame) }
+                    self.follow.setWindowNumber(number)
+                    self.delegate?.stitchOrderHost(below: number)
+                } else if remaining.isEmpty, self.mode != .hidden {
+                    // 若目标仍是当前系统前台且未隐藏，不因瞬时枚举抖动隐藏底板，待后续扫描核实。
+                    let isFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.pid
+                    if !isFront { self.hideHost() }
+                }
+                if !remaining.isEmpty { self.checkVisibility(delays: remaining) }
             }
-            self.checkVisibility(delays: Array(delays.dropFirst()))
         }
     }
 
@@ -621,12 +641,12 @@ final class StitchController {
     private func applicationActivated(_ pid: pid_t) {
         if pid == ProcessInfo.processInfo.processIdentifier { return }
 
-        // 若正在主动切换，且用户手动切到了无关的第三方应用，则尊重用户意图取消本次切换。
+        // 若正在主动切换，只有当用户明确切到另一个普通第三方应用时才取消切换（不因冷启动或辅助进程误取消）。
         if isSwitching {
-            let targetPID = switchingTargetID.flatMap { id in
-                snapshots[id]?.pid ?? NSRunningApplication.runningApplications(withBundleIdentifier: id).first(where: { !$0.isTerminated })?.processIdentifier
-            }
-            if pid != targetPID && pid != switchingPreviousPID {
+            let activated = NSRunningApplication(processIdentifier: pid)
+            let isTarget = activated?.bundleIdentifier == switchingTargetID
+            let isRegularThirdParty = activated?.activationPolicy == .regular
+            if isRegularThirdParty && !isTarget && pid != switchingPreviousPID {
                 cancelSwitch()
             }
             return
@@ -643,6 +663,7 @@ final class StitchController {
             }
             if id == self.activeID, self.snapshots[id]?.window != nil {
                 self.orderHost()
+                self.hideOtherHostedApps(except: id)
                 return
             }
             self.adoptExternalActivation(id: id, pid: pid)
@@ -723,7 +744,7 @@ final class StitchController {
 
     func reorder() { orderHost() }
 
-    /// 菜单弹出、松开图标或取消拖动后，同步把底板排回当前应用窗口正下方。
+    /// 菜单弹出、松开图标或取消拖动后，同步把底板排回当前应用窗口正下方（纯本地窗口列表查询，零主线程 AX 阻塞）。
     func reorderNow() {
         guard mode == .stitched, !isSwitching, let activeID,
               let snapshot = snapshots[activeID], let window = snapshot.window,
@@ -731,8 +752,7 @@ final class StitchController {
             return
         }
         let frame = clientFrame ?? window.frame
-        let winID = AX.windowID(window.ref.element) ?? window.number
-        guard let number = StageGrouper.presentation(pid: snapshot.pid, windowID: winID, frame: frame, host: host).client ?? winID else {
+        guard let number = StageGrouper.presentation(pid: snapshot.pid, windowID: window.number, frame: frame, host: host).client ?? window.number else {
             return
         }
         delegate?.stitchOrderHost(below: number)

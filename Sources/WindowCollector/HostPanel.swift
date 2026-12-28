@@ -9,9 +9,9 @@ final class HostPanel: NSPanel {
     var onRightMouseDown: (() -> Void)?
     /// 底板当前是否垫在应用窗口下面。欢迎页是独立窗口，不需要压低。
     var isBacking: () -> Bool = { false }
-    /// 松开任意侧栏格子后，恢复正常窗口层级并把底板排回应用窗口正下方。
+    /// 松开任意侧栏格子后，把底板排回当前应用窗口正下方。
     var onCellMouseUp: (() -> Void)?
-    private(set) var isPressingCell = false
+    private var isPressingCell = false
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)) {
@@ -20,9 +20,9 @@ final class HostPanel: NSPanel {
             super.sendEvent(event)
             return
         }
+        // 绝不将 level 降到 normal - 1：否则底板会掉到同屏 Excel/P4V 等其他普通窗口后面导致侧栏瞬间消失。
+        // 依靠 PlateView.preventWindowOrdering() 与 BackplateView 常驻中心镂空保证既不闪盖当前应用、也不掉到别的应用后面。
         if event.type == .leftMouseDown, isBacking(), contentView?.hitTest(event.locationInWindow) is RailCell {
-            // 按下侧栏格子期间短暂压低层级，避免系统把底板闪提到应用窗口上方；松手必须无条件恢复。
-            level = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue - 1)
             isPressingCell = true
             super.sendEvent(event)
             return
@@ -30,16 +30,10 @@ final class HostPanel: NSPanel {
         if event.type == .leftMouseUp, isPressingCell {
             isPressingCell = false
             super.sendEvent(event)
-            restoreLevelAndOrder()
+            onCellMouseUp?()
             return
         }
         super.sendEvent(event)
-    }
-
-    func restoreLevelAndOrder() {
-        isPressingCell = false
-        if level != .normal { level = .normal }
-        onCellMouseUp?()
     }
 
     /// 拼接时允许随应用移出屏幕，不让系统把底板拉回来。
@@ -85,7 +79,6 @@ final class HostPanelController {
         panel.onRightMouseDown = { [weak controller] in controller?.reorderNow() }
         panel.isBacking = { [weak controller] in controller?.mode == .stitched }
         panel.onCellMouseUp = { [weak controller] in controller?.reorderNow() }
-        rail.onHoverChange = { [weak self] in self?.updateOpening() }
         rail.onDragChange = { [weak self] in
             guard let self else { return }
             if self.rail.isDragging {
@@ -156,11 +149,9 @@ final class HostPanelController {
         rail.setHidden(true, cell)
     }
 
-    /// 按下侧栏时，系统会先把底板提到应用窗口前面，下一帧才能排回去。
-    /// 指针在侧栏上时，先把被应用盖住的部分挖空，这一帧就看不出来。
+    /// 拼接态下始终将应用窗口所在区域镂空，即便系统短暂重排窗口层级也绝不会闪盖目标应用。
     private func updateOpening() {
-        let isNeeded = rail.isHovering && controller.mode == .stitched
-        plate.opening = isNeeded ? welcome.frame.insetBy(dx: 2, dy: 2) : nil
+        plate.opening = controller.mode == .stitched ? welcome.frame.insetBy(dx: 2, dy: 2) : nil
     }
 
     /// 坐标从主屏左上角起算。平移时直接更新底板，调整大小时交给 AppKit 重新布局。
@@ -226,7 +217,7 @@ final class HostPanelController {
     func order(below windowNumber: Int) {
         // 应用可能在另一个桌面空间：先移出再排序，底板才会出现在当前空间。
         if panel.isVisible, !panel.isOnActiveSpace { panel.orderOut(nil) }
-        if panel.level != .normal, !panel.isPressingCell { panel.level = .normal }
+        if panel.level != .normal { panel.level = .normal }
         panel.order(.below, relativeTo: windowNumber)
     }
 
@@ -236,6 +227,7 @@ final class HostPanelController {
         let size = plate.bounds.size
         rail.frame = NSRect(x: margin, y: margin, width: railWidth - margin * 2, height: size.height - margin * 2)
         welcome.frame = NSRect(x: railWidth, y: margin, width: size.width - railWidth - margin, height: size.height - margin * 2)
+        updateOpening()
         rail.needsLayout = true
         welcome.needsLayout = true
     }
@@ -258,8 +250,18 @@ final class BackplateView: PlateView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    /// 挖空的区域，透过它能看到后面的窗口。
+    /// 挖空的区域，透过它能看到并直接点击后面的目标应用窗口。
     var opening: NSRect? { didSet { if opening != oldValue { updateMask() } } }
+
+    override func layout() {
+        super.layout()
+        if opening != nil { updateMask() }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if let opening, opening.contains(convert(point, from: superview)) { return nil }
+        return super.hitTest(point)
+    }
 
     private func updateMask() {
         CATransaction.begin()
@@ -298,7 +300,6 @@ final class BackplateView: PlateView {
             isDraggingHost = true
             if controller.mode == .stitched { controller.beginHostDrag() }
         }
-        opening = nil
         let origin = NSPoint(x: mouse.x - grabOffset.x, y: mouse.y - grabOffset.y)
         if controller.mode == .stitched {
             controller.dragHost(toAppKit: NSRect(origin: origin, size: window.frame.size))

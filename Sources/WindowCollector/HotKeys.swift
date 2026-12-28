@@ -7,7 +7,7 @@ import WindowCollectorCore
 /// 使用系统的快捷键登记接口：只在按下登记过的组合时收到通知，看不到其他按键，也不需要额外权限。
 @MainActor
 final class HotKeys {
-    private static let signature: OSType = 0x5354_4348 // "STCH"
+    private static let signature: OSType = 0x5743_4F4C // "WCOL"
 
     private let onPress: (Int) -> Void
     private var table = ShortcutTable.standard
