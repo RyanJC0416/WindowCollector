@@ -8,8 +8,10 @@ final class ReleaseTests: XCTestCase {
         XCTAssertLessThan(try version("0.1.9"), try version("v0.1.10"))
         XCTAssertLessThan(try version("0.9.9"), try version("1.0"))
         XCTAssertEqual(try version("v1.2"), try version("1.2.0"))
+        XCTAssertEqual(try version("V1.0"), try version("v1.0"))
+        XCTAssertEqual(try version("V1.0"), try version("1.0.0"))
         XCTAssertEqual(try version("v1.2").description, "1.2.0")
-        for text in ["", "v", "1.x", "1..2", "1.0-beta", "-1.0"] { XCTAssertNil(AppVersion(text), text) }
+        for text in ["", "v", "V", "1.x", "1..2", "1.0-beta", "-1.0"] { XCTAssertNil(AppVersion(text), text) }
     }
 
     func testReadsReleaseAndIgnoresReturnedAddress() throws {

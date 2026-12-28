@@ -5,7 +5,7 @@ public struct AppVersion: Comparable, Sendable, CustomStringConvertible {
     private let parts: [Int]
 
     public init?(_ text: String) {
-        let digits = text.hasPrefix("v") ? text.dropFirst() : text[...]
+        let digits = (text.hasPrefix("v") || text.hasPrefix("V")) ? text.dropFirst() : text[...]
         var parts: [Int] = []
         for part in digits.split(separator: ".", omittingEmptySubsequences: false) {
             guard part.allSatisfy(\.isASCII), let number = Int(part), number >= 0 else { return nil }

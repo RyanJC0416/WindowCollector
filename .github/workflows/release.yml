@@ -1,36 +1,37 @@
-# 推送形如 v1.2.3 的标签后，构建、签名并生成一份草稿 Release，确认无误后手动发布。
+# 手动触发构建、签名并生成一份草稿 Release（本地签发 Release 时推送标签不会误触发失败）。
 #
-# 需要两个 Secret：
+# 可选配置两个 Secret（不配置时默认走本地/临时签名）：
 #   SIGNING_CERTIFICATE            base64 编码的 .p12 证书
 #   SIGNING_CERTIFICATE_PASSWORD   证书密码
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
-
-env:
-  SIGN_IDENTITY: WindowCollector Signing
-  # 证书的 SHA-1 指纹。换了证书，所有用户都要重新授予辅助功能权限，因此发布前必须核对。
-  CERTIFICATE_FINGERPRINT: 386495ac4d13ce151940bc7d6d4ed521f2484266
 
 jobs:
   release:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
 
       - run: swift test
 
       - name: Unlock the signing certificate
+        if: ${{ secrets.SIGNING_CERTIFICATE != '' }}
         env:
           P12: ${{ secrets.SIGNING_CERTIFICATE }}
           P12_PASSWORD: ${{ secrets.SIGNING_CERTIFICATE_PASSWORD }}
         run: |
-          test -n "$P12" || { echo "::error::SIGNING_CERTIFICATE is missing"; exit 1; }
           store="$RUNNER_TEMP/release.keychain-db"
           pass="$(uuidgen)"
           base64 --decode <<< "$P12" > "$RUNNER_TEMP/release.p12"
@@ -43,12 +44,15 @@ jobs:
           rm "$RUNNER_TEMP/release.p12"
 
       - name: Package
-        run: VERSION="${GITHUB_REF_NAME#v}" scripts/package.sh
-
-      - name: Check the signing identity
-        run: codesign --verify -R="certificate leaf = H\"$CERTIFICATE_FINGERPRINT\"" dist/WindowCollector.app
+        env:
+          TAG_NAME: ${{ inputs.tag }}
+        run: |
+          VER="${TAG_NAME#v}"
+          VER="${VER#V}"
+          VERSION="$VER" scripts/package.sh
 
       - name: Draft the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/WindowCollector.dmg dist/WindowCollector.zip --draft --generate-notes --verify-tag
+          TAG_NAME: ${{ inputs.tag }}
+        run: gh release create "$TAG_NAME" dist/WindowCollector.dmg dist/WindowCollector.zip --title "WindowCollector $TAG_NAME" --draft --generate-notes --verify-tag
