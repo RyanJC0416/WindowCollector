@@ -28,13 +28,14 @@ for arch in ${ARCHS:-arm64 x86_64}; do
 done
 
 step "组装 $app"
-rm -rf dist
-install -d "$app/Contents/MacOS" "$app/Contents/Resources"
-lipo "${slices[@]}" -create -output "$app/Contents/MacOS/$name"
-cp Resources/Info.plist "$app/Contents/"
+# 在系统临时目录组装和签名，避免 iCloud Drive 附加扩展属性导致 codesign 报 detritus 错误。
+staged="$scratch/$name.app"
+install -d "$staged/Contents/MacOS" "$staged/Contents/Resources"
+lipo "${slices[@]}" -create -output "$staged/Contents/MacOS/$name"
+cp Resources/Info.plist "$staged/Contents/"
 if [[ -n ${VERSION:-} ]]; then
-  plutil -replace CFBundleShortVersionString -string "$VERSION" "$app/Contents/Info.plist"
-  plutil -replace CFBundleVersion -string "$VERSION" "$app/Contents/Info.plist"
+  plutil -replace CFBundleShortVersionString -string "$VERSION" "$staged/Contents/Info.plist"
+  plutil -replace CFBundleVersion -string "$VERSION" "$staged/Contents/Info.plist"
 fi
 
 icons=$scratch/AppIcon.iconset
@@ -47,16 +48,20 @@ for points in 16 32 128 256 512; do
       --out "$icons/icon_${points}x${points}$suffix.png" > /dev/null
   done
 done
-iconutil --convert icns --output "$app/Contents/Resources/AppIcon.icns" "$icons"
+iconutil --convert icns --output "$staged/Contents/Resources/AppIcon.icns" "$icons"
+xattr -cr "$staged"
 
 step "签名"
-codesign --sign "${SIGN_IDENTITY:--}" --force "$app"
-codesign --verify --strict --verbose "$app"
+codesign --sign "${SIGN_IDENTITY:--}" --force "$staged"
+codesign --verify --strict --verbose "$staged"
 
 step "打包"
-ditto -c -k --keepParent "$app" "dist/$name.zip"
+rm -rf dist
+mkdir -p dist
+ditto --norsrc "$staged" "$app"
+ditto -c -k --norsrc --keepParent "$staged" "dist/$name.zip"
 mkdir "$scratch/disk"
-cp -R "$app" "$scratch/disk/"
+ditto --norsrc "$staged" "$scratch/disk/$name.app"
 ln -s /Applications "$scratch/disk/"
 hdiutil create -quiet -volname "$name" -srcfolder "$scratch/disk" -format UDZO "dist/$name.dmg"
 

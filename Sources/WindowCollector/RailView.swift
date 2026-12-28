@@ -21,7 +21,8 @@ class RailCell: PlateView {
     fileprivate var name: String { "" }
     fileprivate var onHover: ((RailCell, Bool) -> Void)?
     fileprivate let tile = CALayer()
-    fileprivate var isHovering = false { didSet { if isHovering != oldValue { hoverChanged() } } }
+    fileprivate var isHovering = false { didSet { if isHovering != oldValue { onHover?(self, isHovering); updateScale() } } }
+    fileprivate var isPressed = false { didSet { if isPressed != oldValue { updateScale() } } }
     private var hoverArea: NSTrackingArea?
 
     override init(frame: NSRect) {
@@ -80,16 +81,17 @@ class RailCell: PlateView {
         isHovering = bounds.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
     }
 
-    private func hoverChanged() {
-        onHover?(self, isHovering)
-        let scale = isHovering ? Self.hoverScale : 1
+    private func updateScale() {
+        let scale: CGFloat
+        if isPressed { scale = isHovering ? 1.06 : 0.94 }
+        else { scale = isHovering ? Self.hoverScale : 1 }
         let transform = CATransform3DMakeScale(scale, scale, 1)
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             let spring = CASpringAnimation(keyPath: "transform")
             spring.fromValue = tile.presentation()?.transform ?? tile.transform
             spring.toValue = transform
-            spring.stiffness = 320
-            spring.damping = 17
+            spring.stiffness = 340
+            spring.damping = 19
             spring.duration = spring.settlingDuration
             tile.add(spring, forKey: "hover")
         }
@@ -162,15 +164,17 @@ final class AppCell: RailCell {
     private(set) var app: HostedApp
     fileprivate override var name: String { app.name }
     var isActive = false
-    var onDrag: ((AppCell, NSEvent) -> Void)?
-    var onDrop: ((AppCell, NSEvent) -> Void)?
+    var onBeginDrag: ((AppCell, CGPoint, CGPoint) -> Void)?
+    var onDrag: ((AppCell, CGPoint) -> Void)?
+    var onDrop: ((AppCell, CGPoint) -> Void)?
+    var onCancelDrag: ((AppCell) -> Void)?
     var makeMenu: (() -> NSMenu)?
     private var icon: NSImage?
     private let iconLayer = CALayer()
     private let ring = CAShapeLayer()
     private let badge = CALayer()
-    fileprivate private(set) var pressLocation: NSPoint?
-    private var isDragging = false
+    private var gesture = RailCellGesture()
+    private var longPressWork: DispatchWorkItem?
 
     init(app: HostedApp) {
         self.app = app
@@ -224,32 +228,83 @@ final class AppCell: RailCell {
         }
     }
 
-    // MARK: - 点击与拖动
+    // MARK: - 点击与长按拖动
 
     override func mouseDown(with event: NSEvent) {
         super.mouseDown(with: event)
-        if event.modifierFlags.contains(.control) { return popUpMenu() }
-        pressLocation = event.locationInWindow
-        isDragging = false
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        guard let pressLocation else { return }
-        if !isDragging, hypot(event.locationInWindow.x - pressLocation.x, event.locationInWindow.y - pressLocation.y) > 5 { isDragging = true }
-        if isDragging { onDrag?(self, event) }
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        pressLocation = nil
-        if isDragging {
-            isDragging = false
-            onDrop?(self, event)
-        } else {
-            super.mouseUp(with: event)
+        if event.modifierFlags.contains(.control) {
+            cancelGesture()
+            return popUpMenu()
+        }
+        longPressWork?.cancel()
+        longPressWork = nil
+        let point = event.locationInWindow
+        if gesture.mouseDown(at: point) == .armLongPress {
+            isPressed = true
+            let work = DispatchWorkItem { [weak self] in self?.fireLongPress() }
+            longPressWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + RailCellGesture.longPressDelay, execute: work)
         }
     }
 
-    override func rightMouseDown(with event: NSEvent) { popUpMenu() }
+    private func fireLongPress() {
+        longPressWork = nil
+        guard let window, NSEvent.pressedMouseButtons & 1 != 0 else {
+            _ = gesture.cancel()
+            isPressed = false
+            return
+        }
+        let current = window.mouseLocationOutsideOfEventStream
+        if case .beginDrag(let origin) = gesture.longPressFired(currentPoint: current) {
+            isPressed = false
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+            onBeginDrag?(self, origin, current)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let point = event.locationInWindow
+        switch gesture.mouseMoved(to: point) {
+        case .updateDrag:
+            onDrag?(self, point)
+        case .cancelPress:
+            longPressWork?.cancel()
+            longPressWork = nil
+            isPressed = false
+        default:
+            break
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        longPressWork?.cancel()
+        longPressWork = nil
+        isPressed = false
+        let point = event.locationInWindow
+        let inside = bounds.contains(convert(point, from: nil))
+        switch gesture.mouseUp(insideCell: inside) {
+        case .click:
+            onClick?()
+        case .drop:
+            onDrop?(self, point)
+        default:
+            break
+        }
+    }
+
+    func cancelGesture() {
+        longPressWork?.cancel()
+        longPressWork = nil
+        isPressed = false
+        if gesture.cancel() == .cancelDrag {
+            onCancelDrag?(self)
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        cancelGesture()
+        popUpMenu()
+    }
 
     /// 菜单不挂在底板上弹出，否则系统会把底板提到应用窗口上方。
     private func popUpMenu() {
@@ -537,9 +592,7 @@ final class RailView: PlateView {
         reusable.values.forEach { $0.removeFromSuperview() }
         // 拖动途中列表有增减时，原来的位置计算不再成立。
         if let drag, drag.plan.count != cells.count || !cells.contains(where: { $0 === drag.cell }) {
-            drag.cell.tile.isHidden = false
-            drag.preview.finish(detaching: false)
-            finishMotion()
+            cancelActiveDrag()
         }
         if isShown, cells.count > known { makeRoom() }
         needsLayout = true
@@ -617,8 +670,10 @@ final class RailView: PlateView {
         let id = app.id
         cell.onClick = { [weak self] in self?.controller.activate(id) }
         cell.makeMenu = { [weak self] in self?.menu(for: id) ?? NSMenu() }
-        cell.onDrag = { [weak self] cell, event in self?.dragged(cell, event) }
-        cell.onDrop = { [weak self] cell, event in self?.dropped(cell, event) }
+        cell.onBeginDrag = { [weak self] cell, origin, current in self?.beginDrag(cell, origin: origin, current: current) }
+        cell.onDrag = { [weak self] cell, point in self?.updateDrag(cell, locationInWindow: point) }
+        cell.onDrop = { [weak self] cell, point in self?.dropDrag(cell, locationInWindow: point) }
+        cell.onCancelDrag = { [weak self] _ in self?.cancelActiveDrag() }
         cell.setFrameSize(NSSize(width: bounds.width, height: AppCell.height))
         list.addSubview(cell)
         return cell
@@ -726,64 +781,66 @@ final class RailView: PlateView {
 
     private var movable: [RailCell] { cells.filter { !$0.isHidden } + [add] }
 
-    private func dragged(_ cell: AppCell, _ event: NSEvent) {
-        guard let window else { return }
-        let pointer = list.convert(event.locationInWindow, from: nil)
-        if drag?.cell !== cell {
-            guard !controller.isGrouping, let press = cell.pressLocation,
-                  let index = cells.firstIndex(where: { $0 === cell }) else { return }
-            let start = list.convert(press, from: nil)
-            let grab = CGPoint(x: start.x - cell.frame.midX, y: start.y - cell.frame.midY)
-            let preview = RailDragPreview(image: controller.icon(for: cell.app), palette: palette, stage: controller.stageEnabled)
-            drag = Drag(cell: cell, plan: DragReorder(source: index, count: cells.count), grab: grab, preview: preview)
-            cell.tile.isHidden = true
-            nameTag.hide()
-            onDragChange?()
-            clock.start()
-        }
-        guard var drag else { return }
-        drag.detaching = shouldDetach(event)
+    private func beginDrag(_ cell: AppCell, origin: CGPoint, current: CGPoint) {
+        guard window != nil, drag == nil, !controller.isGrouping,
+              let index = cells.firstIndex(where: { $0 === cell }) else { return }
+        let start = list.convert(origin, from: nil)
+        let grab = CGPoint(x: start.x - cell.frame.midX, y: start.y - cell.frame.midY)
+        let preview = RailDragPreview(image: controller.icon(for: cell.app), palette: palette, stage: false)
+        drag = Drag(cell: cell, plan: DragReorder(source: index, count: cells.count), grab: grab, preview: preview)
+        cell.tile.isHidden = true
+        nameTag.hide()
+        onDragChange?()
+        clock.start()
+        updateDrag(cell, locationInWindow: current)
+    }
+
+    private func updateDrag(_ cell: AppCell, locationInWindow: CGPoint) {
+        guard let window, var drag, drag.cell === cell else { return }
+        let pointer = list.convert(locationInWindow, from: nil)
+        drag.detaching = shouldDetach(locationInWindow)
         let start = slot(drag.plan.source).midY
         drag.travel = drag.plan.limited((pointer.y - drag.grab.y - start) / AppCell.height)
-        let point = window.convertPoint(toScreen: event.locationInWindow)
+        let point = window.convertPoint(toScreen: locationInWindow)
         let center = CGPoint(x: point.x - drag.grab.x, y: point.y + drag.grab.y)
         let hint: String
         if !drag.detaching { hint = "" }
         else if cell.app.pid == nil { hint = "松开以移出侧栏" }
-        else if drag.preview.overStrip(point) { hint = "松开以移出分组" }
         else { hint = "松开以放到桌面" }
         drag.preview.move(to: center, hint: hint)
         self.drag = drag
     }
 
-    private func shouldDetach(_ event: NSEvent) -> Bool {
-        DragReorder.detaches(pointerX: convert(event.locationInWindow, from: nil).x, railWidth: bounds.width)
+    private func shouldDetach(_ locationInWindow: CGPoint) -> Bool {
+        DragReorder.detaches(pointerX: convert(locationInWindow, from: nil).x, railWidth: bounds.width)
     }
 
-    private func dropped(_ cell: AppCell, _ event: NSEvent) {
+    private func dropDrag(_ cell: AppCell, locationInWindow: CGPoint) {
         guard let drag, drag.cell === cell else { return }
         self.drag = nil
         cell.tile.isHidden = false
-        // 按下时底板被降到普通层以下，系统分组核对前先恢复窗口层级。
         controller.reorderNow()
-        guard !controller.isGrouping else { return drag.preview.finish(detaching: false) }
-        if let window, shouldDetach(event) {
-            let point = window.convertPoint(toScreen: event.locationInWindow)
-            let strip = drag.preview.overStrip(point)
-            drag.preview.finish(detaching: true, intoStrip: strip)
-            if strip {
-                controller.remove(cell.app.id)
-                // 系统移出菜单异步完成，等待期间保留已经补好的空位。
-                if controller.isGrouping { cell.isHidden = true }
-            } else {
-                controller.releaseToDesktop(cell.app.id, at: point)
-            }
+        if let window, shouldDetach(locationInWindow) {
+            let point = window.convertPoint(toScreen: locationInWindow)
+            drag.preview.finish(detaching: true, intoStrip: false)
+            controller.releaseToDesktop(cell.app.id, at: point)
         } else {
             drag.preview.finish(detaching: false)
             let destination = drag.plan.destination(travel: drag.travel)
             if destination != drag.plan.source { controller.move(cell.app.id, to: destination) }
         }
         cells.forEach { $0.syncHover() }
+        onDragChange?()
+    }
+
+    func cancelActiveDrag() {
+        guard let drag else { return }
+        self.drag = nil
+        drag.cell.cancelGesture()
+        drag.cell.tile.isHidden = false
+        drag.preview.finish(detaching: false)
+        finishMotion()
+        controller.reorderNow()
         onDragChange?()
     }
 

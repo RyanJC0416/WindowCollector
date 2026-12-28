@@ -7,13 +7,13 @@ final class SettingsView: NSView {
 
     fileprivate enum Page: String, CaseIterable {
         case general = "通用"
-        case stage = "台前调度"
+        case stage = "窗口管理"
         case shortcuts = "快捷键"
 
         var symbol: String {
             switch self {
             case .general: return "gearshape"
-            case .stage: return "squares.leading.rectangle"
+            case .stage: return "macwindow.on.rectangle"
             case .shortcuts: return "keyboard"
             }
         }
@@ -266,14 +266,15 @@ final class SettingsView: NSView {
     }
 
     private func stagePage() -> NSView {
-        let status = controller.stageEnabled ? "台前调度已开启，加入的应用会自动合为一组。" : "台前调度已关闭，开启后会自动合组。"
-        let note = label(status + "把缩略图或同组窗口拖到侧栏，图标让出位置后松开即可加入。侧栏图标上下拖动排序，拖到桌面独立使用，拖到左侧缩略图区域移出分组。",
-                         size: 13, color: palette.secondaryText, wraps: true)
+        let note = label(
+            "WindowCollector 不依赖 macOS 台前调度，独立管理已加入的应用窗口。单击侧栏图标或按快捷键原地切换；长按图标后上下拖动可调整顺序，拖出侧栏可移出到桌面；也可直接把桌面上的其他应用窗口拖到侧栏加入。",
+            size: 13, color: palette.secondaryText, wraps: true
+        )
         note.widthAnchor.constraint(equalToConstant: Self.pageWidth).isActive = true
         let picture = StagePicture(palette: palette)
         picture.widthAnchor.constraint(equalToConstant: Self.pageWidth).isActive = true
         picture.heightAnchor.constraint(equalToConstant: 150).isActive = true
-        return pageColumn("台前调度", [(picture, 18), (note, 0)])
+        return pageColumn("窗口管理", [(picture, 18), (note, 0)])
     }
 
     private func shortcutsPage() -> NSView {

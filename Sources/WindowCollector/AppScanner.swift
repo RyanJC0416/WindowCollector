@@ -13,6 +13,7 @@ struct AppWindow: Sendable {
     var ref: AXRef
     let frame: CGRect
     let isMinimized: Bool
+    let isFullScreen: Bool
     let number: Int?
     let minimizeButton: AXRef?
     let isSingleStandardWindow: Bool
@@ -44,6 +45,11 @@ enum AppScanner {
     /// 包含跨进程调用，应在后台队列执行。
     static func snapshots(of targets: [Target]) -> [AppSnapshot] {
         targets.map { AppSnapshot(bundleID: $0.bundleID, pid: $0.pid, window: window(of: $0)) }
+    }
+
+    /// 针对单个运行中应用的即时快照查询，应在后台队列执行。
+    static func snapshot(bundleID: String, pid: pid_t, current: AXRef?) -> AppSnapshot {
+        AppSnapshot(bundleID: bundleID, pid: pid, window: window(of: Target(bundleID: bundleID, pid: pid, current: current)))
     }
 
     /// 按应用标识匹配，避免同名应用或路径别名导致角标错位。
@@ -79,9 +85,21 @@ enum AppScanner {
         }
     }
 
+    /// 兜底识别无边框 Electron / Web 套壳主窗口：有主窗标记、非模态、可调尺寸且满足最小尺寸。
+    private static func isFallbackHostable(_ element: AXUIElement) -> Bool {
+        guard AX.string(element, kAXRoleAttribute) == kAXWindowRole,
+              !AX.bool(element, kAXModalAttribute),
+              AX.bool(element, kAXMainAttribute),
+              isResizable(element),
+              let frame = AX.frame(element) else { return false }
+        return frame.width >= Metrics.minClient.width && frame.height >= Metrics.minClient.height
+    }
+
     private static func window(of target: Target) -> AppWindow? {
         let app = AX.application(target.pid)
-        let windows = AX.elements(app, kAXWindowsAttribute).filter(isHostable)
+        let rawWindows = AX.elements(app, kAXWindowsAttribute)
+        let standardWindows = rawWindows.filter(isHostable)
+        let windows = standardWindows.isEmpty ? rawWindows.filter(isFallbackHostable) : standardWindows
         let main = AX.value(app, kAXMainWindowAttribute)
         let chosen = windows.first { element in target.current.map { CFEqual($0.element, element) } ?? false }
             ?? windows.first { element in main.map { CFEqual($0, element) } ?? false }
@@ -97,6 +115,7 @@ enum AppScanner {
             ref: AXRef(element: element),
             frame: frame,
             isMinimized: AX.bool(element, kAXMinimizedAttribute),
+            isFullScreen: AX.bool(element, "AXFullScreen"),
             number: AX.windowID(element),
             minimizeButton: AX.element(element, kAXMinimizeButtonAttribute).map(AXRef.init),
             // 状态栏面板也会出现在 AXWindows 中，只有其他可托管窗口会与主窗口争用分组。

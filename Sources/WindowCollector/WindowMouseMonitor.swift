@@ -103,13 +103,12 @@ final class WindowMouseMonitor {
             CGEvent.tapEnable(tap: tap, enable: true)
             return
         }
-        guard controller.stageEnabled else { return reset() }
         if type == .leftMouseDown {
             reset()
             guard pid != getpid(), receiver > 0, let host = controller.dropHost,
                   let process = NSRunningApplication(processIdentifier: pid),
-                  process.bundleIdentifier == "com.apple.WindowManager" ||
-                    (process.activationPolicy == .regular && process.bundleURL != nil && receiver != controller.dropClientID),
+                  process.activationPolicy == .regular, process.bundleURL != nil,
+                  receiver != controller.dropClientID,
                   let item = StageGrouper.dragSource(receiver: receiver, process: process, point: point, host: host),
                   item.app.bundleIdentifier != nil else { return }
             source = item

@@ -9,25 +9,37 @@ final class HostPanel: NSPanel {
     var onRightMouseDown: (() -> Void)?
     /// 底板当前是否垫在应用窗口下面。欢迎页是独立窗口，不需要压低。
     var isBacking: () -> Bool = { false }
-    /// 松开新增或设置按钮后，把底板排回应用窗口正下方。
-    var onButtonReleased: (() -> Void)?
-    private var isPressingButton = false
+    /// 松开任意侧栏格子后，恢复正常窗口层级并把底板排回应用窗口正下方。
+    var onCellMouseUp: (() -> Void)?
+    private(set) var isPressingCell = false
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)) {
             NSApp.preventWindowOrdering()
             onRightMouseDown?()
-        } else if event.type == .leftMouseDown, contentView?.hitTest(event.locationInWindow) is AppCell {
-            // 松开鼠标时系统可能先把底板提到最前，按下时就让它留在普通窗口下方。
+            super.sendEvent(event)
+            return
+        }
+        if event.type == .leftMouseDown, isBacking(), contentView?.hitTest(event.locationInWindow) is RailCell {
+            // 按下侧栏格子期间短暂压低层级，避免系统把底板闪提到应用窗口上方；松手必须无条件恢复。
             level = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue - 1)
-        } else if event.type == .leftMouseDown, isBacking(), contentView?.hitTest(event.locationInWindow) is RailCell {
-            level = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue - 1)
-            isPressingButton = true
-        } else if event.type == .leftMouseUp, isPressingButton {
-            isPressingButton = false
-            onButtonReleased?()
+            isPressingCell = true
+            super.sendEvent(event)
+            return
+        }
+        if event.type == .leftMouseUp, isPressingCell {
+            isPressingCell = false
+            super.sendEvent(event)
+            restoreLevelAndOrder()
+            return
         }
         super.sendEvent(event)
+    }
+
+    func restoreLevelAndOrder() {
+        isPressingCell = false
+        if level != .normal { level = .normal }
+        onCellMouseUp?()
     }
 
     /// 拼接时允许随应用移出屏幕，不让系统把底板拉回来。
@@ -72,8 +84,16 @@ final class HostPanelController {
         panel.contentView = plate
         panel.onRightMouseDown = { [weak controller] in controller?.reorderNow() }
         panel.isBacking = { [weak controller] in controller?.mode == .stitched }
-        panel.onButtonReleased = { [weak controller] in controller?.reorderNow() }
+        panel.onCellMouseUp = { [weak controller] in controller?.reorderNow() }
         rail.onHoverChange = { [weak self] in self?.updateOpening() }
+        rail.onDragChange = { [weak self] in
+            guard let self else { return }
+            if self.rail.isDragging {
+                self.controller.onEscape = { [weak self] in self?.rail.cancelActiveDrag() }
+            } else if self.growth == nil {
+                self.controller.onEscape = nil
+            }
+        }
         plate.addSubview(rail)
         plate.addSubview(welcome)
     }
@@ -196,10 +216,9 @@ final class HostPanelController {
         }
     }
 
-    /// 台前调度管理分组，调度中心只展示当前应用。独立的欢迎页保留自己的预览。
+    /// 始终允许底板跟随当前应用窗口，不依赖台前调度分组。
     func setGrouped(_ grouped: Bool) {
-        var behavior: NSWindow.CollectionBehavior = [.fullScreenNone]
-        if !grouped { behavior.insert(.canJoinAllApplications) }
+        var behavior: NSWindow.CollectionBehavior = [.canJoinAllApplications, .fullScreenNone]
         if controller.mode == .stitched { behavior.insert(.transient) }
         if panel.collectionBehavior != behavior { panel.collectionBehavior = behavior }
     }
@@ -207,8 +226,7 @@ final class HostPanelController {
     func order(below windowNumber: Int) {
         // 应用可能在另一个桌面空间：先移出再排序，底板才会出现在当前空间。
         if panel.isVisible, !panel.isOnActiveSpace { panel.orderOut(nil) }
-        // 按住图标时仍有上一窗口的排序回调，等松开并确认可见窗口后再恢复层级。
-        if panel.level != .normal, NSEvent.pressedMouseButtons & 1 == 0 { panel.level = .normal }
+        if panel.level != .normal, !panel.isPressingCell { panel.level = .normal }
         panel.order(.below, relativeTo: windowNumber)
     }
 
@@ -228,6 +246,8 @@ final class BackplateView: PlateView {
     var palette = Palette.light { didSet { needsDisplay = true } }
     private let controller: StitchController
     private var grabOffset: NSPoint?
+    private var pressScreen: NSPoint?
+    private var isDraggingHost = false
 
     init(controller: StitchController) {
         self.controller = controller
@@ -264,15 +284,21 @@ final class BackplateView: PlateView {
 
     override func mouseDown(with event: NSEvent) {
         super.mouseDown(with: event)
-        // 以按下事件的抓取点为准，主线程忙时指针可能已经移开。
+        // 仅在真正移动超过 3pt 时才开始拖动窗口，避免单击空白处卡住拖动状态。
         grabOffset = event.locationInWindow
-        controller.beginHostDrag()
+        pressScreen = NSEvent.mouseLocation
+        isDraggingHost = false
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard let window, let grabOffset else { return }
-        opening = nil
         let mouse = NSEvent.mouseLocation
+        if !isDraggingHost {
+            guard let pressScreen, hypot(mouse.x - pressScreen.x, mouse.y - pressScreen.y) > 3 else { return }
+            isDraggingHost = true
+            if controller.mode == .stitched { controller.beginHostDrag() }
+        }
+        opening = nil
         let origin = NSPoint(x: mouse.x - grabOffset.x, y: mouse.y - grabOffset.y)
         if controller.mode == .stitched {
             controller.dragHost(toAppKit: NSRect(origin: origin, size: window.frame.size))
@@ -283,7 +309,11 @@ final class BackplateView: PlateView {
 
     override func mouseUp(with event: NSEvent) {
         grabOffset = nil
-        controller.endHostDrag()
+        pressScreen = nil
+        if isDraggingHost {
+            isDraggingHost = false
+            controller.endHostDrag()
+        }
     }
 }
 

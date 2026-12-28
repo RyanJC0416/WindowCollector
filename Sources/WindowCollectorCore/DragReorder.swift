@@ -25,9 +25,9 @@ public struct DragReorder: Equatable, Sendable {
         min(max(travel, -CGFloat(source)), CGFloat(count - 1 - source))
     }
 
-    /// 留出横向容差，沿侧栏拖到首尾时仍按排序处理。
+    /// 留出足够的横向容差，沿侧栏上下排序时不会误判为拖出到桌面。
     public static func detaches(pointerX: CGFloat, railWidth: CGFloat) -> Bool {
-        pointerX < -16 || pointerX > railWidth + 16
+        pointerX < -36 || pointerX > railWidth + 44
     }
 
     /// 此刻松手会落在第几项。

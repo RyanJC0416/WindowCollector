@@ -5,11 +5,11 @@ final class DragReorderTests: XCTestCase {
     private let drag = DragReorder(source: 1, count: 5)
 
     func testHorizontalDropRequiresClearingTheRail() {
-        for x in [-16, 0, 30, 60, 76] {
+        for x in [-36, -16, 0, 30, 60, 104] {
             XCTAssertFalse(DragReorder.detaches(pointerX: CGFloat(x), railWidth: 60))
         }
-        XCTAssertTrue(DragReorder.detaches(pointerX: -17, railWidth: 60))
-        XCTAssertTrue(DragReorder.detaches(pointerX: 77, railWidth: 60))
+        XCTAssertTrue(DragReorder.detaches(pointerX: -37, railWidth: 60))
+        XCTAssertTrue(DragReorder.detaches(pointerX: 105, railWidth: 60))
     }
 
     func testDestinationRoundsAndStaysInList() {

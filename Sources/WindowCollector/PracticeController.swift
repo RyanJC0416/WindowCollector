@@ -193,7 +193,7 @@ final class PracticeController: NSObject {
         case .finished:
             content = .message(
                 sewn.count == Step.allCases.count ? "学会了" : "可以开始了",
-                "接下来换成你自己的应用\n拖入和拖出需要开启台前调度",
+                "接下来换成你自己的应用\n长按图标可拖动排序或移出到桌面",
                 [ending]
             )
         }
@@ -267,8 +267,8 @@ final class PracticeController: NSObject {
             // 中途把应用拖了出去，先请回来再继续。
             if loose.isEmpty { point(at: rail.add, "点「+」，再加入一个") } else { point(at: loose.last, "拖回侧栏，继续") }
         case .change: point(at: idle.flatMap { rail.cell(for: $0.id) }, "点一下，原地切换")
-        case .sort: point(at: apps.last.flatMap { rail.cell(for: $0.id) }, "上下拖动，换个顺序")
-        case .detach: point(at: idle.flatMap { rail.cell(for: $0.id) }, "拖到桌面，并排看")
+        case .sort: point(at: apps.last.flatMap { rail.cell(for: $0.id) }, "长按并上下拖动，换个顺序")
+        case .detach: point(at: idle.flatMap { rail.cell(for: $0.id) }, "长按并拖到桌面，并排看")
         }
     }
 
