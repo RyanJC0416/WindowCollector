@@ -25,7 +25,8 @@ final class DialogPresenter: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let destination = target ?? coordinator.activeController
         panel.begin { [coordinator] response in
-            if response == .OK, let url = panel.url { destination?.add(url) } else { coordinator.returnFocus() }
+            if response == .OK, let url = panel.url { destination?.add(url, opening: false) }
+            coordinator.returnFocus()
         }
     }
 

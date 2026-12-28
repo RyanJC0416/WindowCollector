@@ -11,6 +11,27 @@ final class HostedAppTests: XCTestCase {
         }
     }
 
+    func testParseDockBadgeSupportsCountsDotsAndExclamation() {
+        XCTAssertEqual(HostedApp.parseBadge("3"), .text("3"))
+        XCTAssertEqual(HostedApp.parseBadge("99+"), .text("99+"))
+        XCTAssertEqual(HostedApp.parseBadge("•"), .dot)
+        XCTAssertEqual(HostedApp.parseBadge("●"), .dot)
+        XCTAssertEqual(HostedApp.parseBadge("!"), .text("!"))
+        XCTAssertNil(HostedApp.parseBadge("0"))
+        XCTAssertNil(HostedApp.parseBadge("50%"))
+        XCTAssertNil(HostedApp.parseBadge("正在下载"))
+    }
+
+    func testRunStateLabels() {
+        XCTAssertEqual(AppRunState.active.statusLabel, "运行中")
+        XCTAssertEqual(AppRunState.background(hidden: false).statusLabel, "后台运行中")
+        XCTAssertEqual(AppRunState.background(hidden: true).statusLabel, "后台运行中（已隐藏）")
+        XCTAssertEqual(AppRunState.stopped.statusLabel, "未运行")
+        XCTAssertTrue(AppRunState.active.isRunning)
+        XCTAssertTrue(AppRunState.background(hidden: true).isRunning)
+        XCTAssertFalse(AppRunState.stopped.isRunning)
+    }
+
     func testMoveClampsToBounds() {
         var apps = [app("a"), app("b"), app("c")]
         apps.move(id: "a", to: 1)

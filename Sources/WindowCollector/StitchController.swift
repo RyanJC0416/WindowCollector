@@ -279,22 +279,22 @@ final class StitchController {
         }
         isScanning = true
         let running = AppScanner.runningApps()
-        let ids = Set(apps.map(\.id))
-        let targets = apps.compactMap { app -> AppScanner.Target? in
+        let hostedSnapshot = apps
+        let targets = hostedSnapshot.compactMap { app -> AppScanner.Target? in
             guard let process = running.first(where: { $0.bundleIdentifier == app.id }) else { return nil }
             let current = snapshots[app.id].flatMap { $0.pid == process.processIdentifier ? $0.window?.ref : nil }
             return AppScanner.Target(bundleID: app.id, pid: process.processIdentifier, current: current)
         }
         scanQueue.async { [weak self] in
             let result = AppScanner.snapshots(of: targets)
-            let badges = AppScanner.dockBadges(for: ids)
+            let badges = AppScanner.dockBadges(for: hostedSnapshot)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { self?.merge(result, badges: badges) }
             }
         }
     }
 
-    private func merge(_ found: [AppSnapshot], badges: [String: String]) {
+    private func merge(_ found: [AppSnapshot], badges: [String: DockBadge]) {
         isScanning = false
         guard scanTimer?.isValid == true else { return }
         let previousWindow = activeID.flatMap { snapshots[$0]?.window }
@@ -313,8 +313,11 @@ final class StitchController {
 
         let previous = apps
         for index in apps.indices {
-            apps[index].pid = snapshots[apps[index].id]?.pid
-            apps[index].badge = badges[apps[index].id]
+            let id = apps[index].id
+            let pid = snapshots[id]?.pid
+            apps[index].pid = pid
+            apps[index].dockBadge = badges[id]
+            apps[index].runState = computeRunState(id: id, pid: pid)
         }
         let isFirst = !didInitialScan
         didInitialScan = true
@@ -564,6 +567,26 @@ final class StitchController {
     }
 
     /// 只有目标应用已确认出现、对齐并绑定到底板后，才隐藏本组其余应用（且绝不隐藏其他并行分组窗口正在展示的应用）。
+    private func computeRunState(id: String, pid: pid_t?) -> AppRunState {
+        guard let pid, let proc = NSRunningApplication(processIdentifier: pid), !proc.isTerminated else {
+            return .stopped
+        }
+        if id == activeID && mode == .stitched && !proc.isHidden {
+            return .active
+        }
+        return .background(hidden: proc.isHidden)
+    }
+
+    private func refreshAppRunStates() {
+        for index in apps.indices {
+            let id = apps[index].id
+            let pid = snapshots[id]?.pid
+                ?? NSRunningApplication.runningApplications(withBundleIdentifier: id).first(where: { !$0.isTerminated })?.processIdentifier
+            apps[index].pid = pid
+            apps[index].runState = computeRunState(id: id, pid: pid)
+        }
+    }
+
     private func commitSwitch(id: String, pid: pid_t, window: AppWindow, frame: CGRect, extraHideBundleIDs: [String]) {
         snapshots[id] = AppSnapshot(bundleID: id, pid: pid, window: window)
         coordinator?.clearHiddenByUs(pid)
@@ -583,6 +606,7 @@ final class StitchController {
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
             hideOtherHostedApps(except: id, extraBundleIDs: extraHideBundleIDs)
         }
+        refreshAppRunStates()
         delegate?.stitchDidChange()
     }
 
@@ -982,12 +1006,18 @@ final class StitchController {
         }
         if !apps.contains(where: { $0.id == bundleID }) {
             let entry = HostedAppEntry(bundleID: bundleID, path: url.path)
-            let app = HostedApp(entry: entry, name: Self.displayName(url.path))
+            let runningProc = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first { !$0.isTerminated }
+            let pid = runningProc?.processIdentifier
+            let state: AppRunState = runningProc.map { .background(hidden: $0.isHidden) } ?? .stopped
+            let app = HostedApp(entry: entry, name: Self.displayName(url.path), pid: pid, runState: state)
             apps.insert(app, at: min(index ?? apps.count, apps.count))
             persistApps()
             delegate?.stitchDidChange()
         }
-        guard opening else { return }
+        guard opening else {
+            scan()
+            return
+        }
         if let hosted = apps.first(where: { $0.id == bundleID }) {
             beginSwitch(to: hosted, preferredWindow: dropped, extraHideBundleIDs: [])
         }
@@ -1066,6 +1096,63 @@ final class StitchController {
             delegate?.stitchDidChange()
             reorderNow()
         }
+    }
+
+    /// 将应用隐藏到后台；若正是当前前台应用则平滑切到组内下一可用应用。
+    func hideApp(_ id: String) {
+        coordinator?.markFocused(self)
+        guard let proc = NSRunningApplication.runningApplications(withBundleIdentifier: id).first(where: { !$0.isTerminated }) else {
+            return
+        }
+        if activeID == id {
+            rememberCurrentSize()
+            stopFollowing()
+            activeID = nil
+            clientFrame = nil
+        }
+        let pid = proc.processIdentifier
+        let snap = snapshots[id] ?? AppSnapshot(bundleID: id, pid: pid, window: nil)
+        coordinator?.markHiddenByUs(pid, snapshot: snap)
+        proc.hide()
+        refreshAppRunStates()
+        if activeID == nil {
+            let protected = coordinator?.protectedPIDs(excluding: self) ?? []
+            if let next = apps.first(where: { $0.id != id && canShow($0) && !(snapshots[$0.id].map { protected.contains($0.pid) } ?? false) }) {
+                activate(next.id)
+            } else {
+                setMode(.standalone)
+                delegate?.stitchDidChange()
+            }
+        } else {
+            delegate?.stitchDidChange()
+        }
+    }
+
+    /// 退出（或强制退出）指定应用进程，但不从当前分组移除图标。
+    func quitApp(_ id: String, force: Bool = false) {
+        coordinator?.markFocused(self)
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: id).filter { !$0.isTerminated }
+        guard !running.isEmpty else { return }
+        if switchingTargetID == id { cancelSwitch() }
+        let wasActive = activeID == id
+        if wasActive {
+            rememberCurrentSize()
+            stopFollowing()
+            activeID = nil
+            clientFrame = nil
+        }
+        for proc in running {
+            coordinator?.clearHiddenByUs(proc.processIdentifier)
+            if force { _ = proc.forceTerminate() } else { _ = proc.terminate() }
+        }
+        snapshots.removeValue(forKey: id)
+        refreshAppRunStates()
+        if wasActive {
+            activateFallback()
+        } else {
+            delegate?.stitchDidChange()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.scan() }
     }
 
     func move(_ id: String, to index: Int) {

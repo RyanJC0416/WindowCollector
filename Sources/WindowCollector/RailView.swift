@@ -170,6 +170,7 @@ final class AppCell: RailCell {
     private(set) var app: HostedApp
     fileprivate override var name: String { app.name }
     var isActive = false
+    var groupAccent = NSColor.hex(0x5B8CFF)
     var onBeginDrag: ((AppCell, CGPoint, CGPoint) -> Void)?
     var onDrag: ((AppCell, CGPoint) -> Void)?
     var onDrop: ((AppCell, CGPoint) -> Void)?
@@ -178,6 +179,7 @@ final class AppCell: RailCell {
     private var icon: NSImage?
     private let iconLayer = CALayer()
     private let ring = CAShapeLayer()
+    private let statusIndicator = CAShapeLayer()
     private let badge = CALayer()
     private var gesture = RailCellGesture()
     private var longPressWork: DispatchWorkItem?
@@ -190,47 +192,90 @@ final class AppCell: RailCell {
         ring.path = CGPath(roundedRect: tile.bounds.insetBy(dx: 1, dy: 1), cornerWidth: 14, cornerHeight: 14, transform: nil)
         ring.fillColor = nil
         ring.lineWidth = 2
+        badge.shadowColor = NSColor.black.cgColor
+        badge.shadowOpacity = 0.34
+        badge.shadowRadius = 2.6
+        badge.shadowOffset = CGSize(width: 0, height: -1)
         tile.addSublayer(ring)
         tile.addSublayer(iconLayer)
+        tile.addSublayer(statusIndicator)
         tile.addSublayer(badge)
     }
 
-    func update(_ app: HostedApp, icon: NSImage) {
+    func update(_ app: HostedApp, icon: NSImage, groupAccent: NSColor) {
         self.app = app
         self.icon = icon
-        let label = app.badge.map { "\(app.name)，\($0) 条未读" } ?? app.name
-        setAccessibilityLabel(label)
+        self.groupAccent = groupAccent
+        let badgeDesc = app.dockBadge.map { "，\($0.accessibilityText)" } ?? ""
+        setAccessibilityLabel("\(app.name)，\(app.runState.statusLabel)\(badgeDesc)")
         withoutAnimation(updateTile)
     }
 
     fileprivate override func updateTile() {
         iconLayer.contentsScale = contentScale
         iconLayer.contents = icon?.layerContents(forContentsScale: contentScale)
-        // 未运行的应用淡显，点击后启动。
-        iconLayer.opacity = app.pid == nil ? 0.4 : 1
+        // 未运行淡显，运行中/后台运行均全彩显示，区分更直观。
+        iconLayer.opacity = app.runState.isRunning ? 1 : 0.38
+
         ring.contentsScale = contentScale
-        ring.strokeColor = palette.accent.cgColor
+        ring.strokeColor = groupAccent.cgColor
         ring.isHidden = !isActive
-        badge.isHidden = app.badge == nil
-        guard let count = app.badge else { return }
-        let image = Self.badgeImage(count)
+
+        // 底部极简状态标识：当前活跃 = 亮绿小胶囊；后台运行 = Dock 风格小圆点；未运行 = 隐藏。
+        statusIndicator.contentsScale = contentScale
+        switch app.runState {
+        case .stopped:
+            statusIndicator.isHidden = true
+        case .active:
+            statusIndicator.isHidden = false
+            let pill = CGRect(x: tile.bounds.midX - 6, y: tile.bounds.maxY - 2, width: 12, height: 3.5)
+            statusIndicator.path = CGPath(roundedRect: pill, cornerWidth: 1.75, cornerHeight: 1.75, transform: nil)
+            statusIndicator.fillColor = NSColor.hex(0x34C759).cgColor
+        case .background:
+            statusIndicator.isHidden = false
+            let dot = CGRect(x: tile.bounds.midX - 2.25, y: tile.bounds.maxY - 2.5, width: 4.5, height: 4.5)
+            statusIndicator.path = CGPath(ellipseIn: dot, transform: nil)
+            let dotColor = palette.isDark
+                ? NSColor.white.withAlphaComponent(0.62)
+                : NSColor.black.withAlphaComponent(0.38)
+            statusIndicator.fillColor = dotColor.cgColor
+        }
+
+        // 与 macOS Dock 保持一致的右上角通知红标 / 红点。
+        guard let dockBadge = app.dockBadge else {
+            badge.isHidden = true
+            return
+        }
+        badge.isHidden = false
+        let image = Self.badgeImage(dockBadge)
         badge.contentsScale = contentScale
-        badge.frame = CGRect(origin: CGPoint(x: 50 - image.size.width, y: 0), size: image.size)
+        let originX = min(tile.bounds.width - image.size.width + 3, tile.bounds.width - 10)
+        badge.frame = CGRect(origin: CGPoint(x: originX, y: -1), size: image.size)
         badge.contents = image.layerContents(forContentsScale: contentScale)
     }
 
-    private static func badgeImage(_ text: String) -> NSImage {
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-        let label = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: Palette.light.onAccent])
-        let size = label.size()
-        let width = min(50, max(18, ceil(size.width) + 8))
-        return NSImage(size: NSSize(width: width, height: 18), flipped: false) { rect in
-            Palette.badge.setFill()
-            NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9).fill()
-            let scale = min(1, (rect.width - 6) / size.width)
-            NSGraphicsContext.current?.cgContext.scaleBy(x: scale, y: scale)
-            label.draw(at: CGPoint(x: rect.midX / scale - size.width / 2, y: rect.midY / scale - size.height / 2))
-            return true
+    private static func badgeImage(_ badge: DockBadge) -> NSImage {
+        switch badge {
+        case .dot:
+            return NSImage(size: NSSize(width: 11, height: 11), flipped: false) { rect in
+                Palette.badge.setFill()
+                NSBezierPath(ovalIn: rect).fill()
+                return true
+            }
+        case .text(let text):
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+            let label = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.white])
+            let size = label.size()
+            let height: CGFloat = 18
+            let width = min(48, max(height, ceil(size.width) + 10))
+            return NSImage(size: NSSize(width: width, height: height), flipped: false) { rect in
+                Palette.badge.setFill()
+                NSBezierPath(roundedRect: rect, xRadius: height / 2, yRadius: height / 2).fill()
+                let scale = min(1, (rect.width - 8) / max(size.width, 1))
+                NSGraphicsContext.current?.cgContext.scaleBy(x: scale, y: scale)
+                label.draw(at: CGPoint(x: rect.midX / scale - size.width / 2, y: rect.midY / scale - size.height / 2 + 0.3))
+                return true
+            }
         }
     }
 
@@ -502,7 +547,14 @@ protocol RailSource: AnyObject {
     func move(_ id: String, to index: Int)
     func remove(_ id: String)
     func releaseToDesktop(_ id: String, at point: CGPoint)
+    func hideApp(_ id: String)
+    func quitApp(_ id: String, force: Bool)
     func reorderNow()
+}
+
+extension RailSource {
+    func hideApp(_ id: String) {}
+    func quitApp(_ id: String, force: Bool) {}
 }
 
 extension StitchController: RailSource {
@@ -634,12 +686,13 @@ final class RailView: PlateView {
         var reusable = Dictionary(uniqueKeysWithValues: cells.map { ($0.app.id, $0) })
         let known = cells.count
         let isShown = window?.isVisible == true && drag == nil && !clock.isRunning
+        let groupAccent = NSColor.hex(controller.currentGroup.colorHex)
         cells = controller.apps.map { app in
             let cell = reusable.removeValue(forKey: app.id) ?? makeCell(app)
             cell.palette = palette
             if !controller.isGrouping { cell.isHidden = false }
             cell.isActive = app.id == controller.activeID
-            cell.update(app, icon: controller.icon(for: app))
+            cell.update(app, icon: controller.icon(for: app), groupAccent: groupAccent)
             return cell
         }
         reusable.values.forEach { $0.removeFromSuperview() }
@@ -699,15 +752,15 @@ final class RailView: PlateView {
         return screenPoint(CGPoint(x: slot(index).midX, y: slot(index).midY))
     }
 
-    /// 图标落下后再切换过去。查找和移动窗口会占用主线程，放在飞行途中会卡顿。
+    /// 图标落下后只显示图标，不再自动拉起/切换新加入的应用（练习引导保留原步骤推进）。
     func land() {
         guard let (id, url) = arriving else { return }
         arriving = nil
         if let cell = cells.first(where: { $0.app.id == id }) {
             cell.withoutAnimation { cell.tile.isHidden = false }
         }
+        guard !controller.canManageGroups else { return }
         DispatchQueue.main.async { [controller] in
-            // 图标落下前用户可能已经移除该应用。
             guard controller.apps.contains(where: { $0.id == id }) else { return }
             controller.add(url, opening: true)
         }
@@ -934,11 +987,48 @@ final class RailView: PlateView {
 
     private func menu(for id: String) -> NSMenu {
         let menu = NSMenu()
-        menu.addItem(ActionItem("切换到此应用") { [weak self] in self?.controller.activate(id) })
-        menu.addItem(ActionItem("移到首位") { [weak self] in self?.controller.move(id, to: 0) })
+        guard let app = controller.apps.first(where: { $0.id == id }) else { return menu }
+
+        // 顶部状态栏：清晰标示运行中 / 后台运行中 / 未运行。
+        let statusItem = NSMenuItem(title: "\(app.name) · \(app.runState.statusLabel)", action: nil, keyEquivalent: "")
+        statusItem.isEnabled = false
+        switch app.runState {
+        case .active:
+            statusItem.image = NSImage.symbol("circle.fill", size: 8, color: NSColor.hex(0x34C759))
+        case .background:
+            statusItem.image = NSImage.symbol("circle.lefthalf.filled", size: 9, color: palette.secondaryText)
+        case .stopped:
+            statusItem.image = NSImage.symbol("circle", size: 8, color: palette.secondaryText.withAlphaComponent(0.6))
+        }
+        menu.addItem(statusItem)
         menu.addItem(.separator())
-        menu.addItem(ActionItem("从窗口中移除") { [weak self] in self?.controller.remove(id) })
+
+        switch app.runState {
+        case .stopped:
+            menu.addItem(ActionItem("启动应用") { [weak self] in self?.controller.activate(id) })
+        case .active:
+            menu.addItem(ActionItem("隐藏到后台") { [weak self] in self?.controller.hideApp(id) })
+            addQuitItems(to: menu, id: id)
+        case .background:
+            menu.addItem(ActionItem("切换到此应用") { [weak self] in self?.controller.activate(id) })
+            addQuitItems(to: menu, id: id)
+        }
+
+        menu.addItem(.separator())
+        if controller.apps.first?.id != id {
+            menu.addItem(ActionItem("移到首位") { [weak self] in self?.controller.move(id, to: 0) })
+        }
+        menu.addItem(ActionItem("从当前分组移除") { [weak self] in self?.controller.remove(id) })
         return menu
+    }
+
+    /// 常规“退出应用” + 按住 ⌥ Option 切换为“强制退出应用”（符合 macOS 原生菜单习惯）。
+    private func addQuitItems(to menu: NSMenu, id: String) {
+        menu.addItem(ActionItem("退出应用") { [weak self] in self?.controller.quitApp(id, force: false) })
+        let forceQuit = ActionItem("强制退出应用") { [weak self] in self?.controller.quitApp(id, force: true) }
+        forceQuit.isAlternate = true
+        forceQuit.keyEquivalentModifierMask = [.option]
+        menu.addItem(forceQuit)
     }
 }
 

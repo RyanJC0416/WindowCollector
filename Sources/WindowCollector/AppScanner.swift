@@ -111,18 +111,27 @@ enum AppScanner {
         AppSnapshot(bundleID: bundleID, pid: pid, window: window(of: Target(bundleID: bundleID, pid: pid, current: current)))
     }
 
-    /// 按应用标识匹配，避免同名应用或路径别名导致角标错位。
-    static func dockBadges(for ids: Set<String>) -> [String: String] {
-        guard !ids.isEmpty, let dock = NSRunningApplication.runningApplications(
+    /// 按应用标识（并兜底匹配 Dock 显示名）同步系统 Dock 栏的通知角标。
+    static func dockBadges(for apps: [HostedApp]) -> [String: DockBadge] {
+        guard !apps.isEmpty, let dock = NSRunningApplication.runningApplications(
             withBundleIdentifier: "com.apple.dock"
         ).first else { return [:] }
+        let ids = Set(apps.map(\.id))
+        let idByName = Dictionary(apps.map { ($0.name, $0.id) }, uniquingKeysWith: { first, _ in first })
         let lists = AX.elements(AX.application(dock.processIdentifier), kAXChildrenAttribute)
-        var badges: [String: String] = [:]
+        var badges: [String: DockBadge] = [:]
         for item in lists.flatMap({ AX.elements($0, kAXChildrenAttribute) }) {
-            guard let url = AX.value(item, kAXURLAttribute) as? URL, url.pathExtension == "app",
-                  let id = Bundle(url: url)?.bundleIdentifier, ids.contains(id),
-                  let count = HostedApp.badgeCount(AX.string(item, "AXStatusLabel")) else { continue }
-            badges[id] = count
+            guard let badge = HostedApp.parseBadge(AX.string(item, "AXStatusLabel")) else { continue }
+            var matchedID: String?
+            if let url = AX.value(item, kAXURLAttribute) as? URL,
+               url.pathExtension.caseInsensitiveCompare("app") == .orderedSame,
+               let bundleID = Bundle(url: url)?.bundleIdentifier,
+               ids.contains(bundleID) {
+                matchedID = bundleID
+            } else if let title = AX.string(item, kAXTitleAttribute), let fallbackID = idByName[title] {
+                matchedID = fallbackID
+            }
+            if let matchedID { badges[matchedID] = badge }
         }
         return badges
     }

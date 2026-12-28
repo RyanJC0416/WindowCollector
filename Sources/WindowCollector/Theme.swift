@@ -27,7 +27,7 @@ extension Theme {
 /// 界面配色。蓝色与橙色取自应用图标，其余是同一色相的深浅。
 struct Palette {
     let isDark: Bool
-    static let badge = NSColor.hex(0xDA291C) // PANTONE 485 C
+    static let badge = NSColor.hex(0xFF3B30) // macOS Dock 通知红
 
     /// 底板。
     let backdrop: NSColor
