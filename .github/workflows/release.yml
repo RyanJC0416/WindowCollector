@@ -13,7 +13,7 @@ permissions:
   contents: write
 
 env:
-  SIGN_IDENTITY: StitchWindow Signing
+  SIGN_IDENTITY: WindowCollector Signing
   # 证书的 SHA-1 指纹。换了证书，所有用户都要重新授予辅助功能权限，因此发布前必须核对。
   CERTIFICATE_FINGERPRINT: 386495ac4d13ce151940bc7d6d4ed521f2484266
 
@@ -46,9 +46,9 @@ jobs:
         run: VERSION="${GITHUB_REF_NAME#v}" scripts/package.sh
 
       - name: Check the signing identity
-        run: codesign --verify -R="certificate leaf = H\"$CERTIFICATE_FINGERPRINT\"" dist/StitchWindow.app
+        run: codesign --verify -R="certificate leaf = H\"$CERTIFICATE_FINGERPRINT\"" dist/WindowCollector.app
 
       - name: Draft the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/StitchWindow.dmg dist/StitchWindow.zip --draft --generate-notes --verify-tag
+        run: gh release create "$GITHUB_REF_NAME" dist/WindowCollector.dmg dist/WindowCollector.zip --draft --generate-notes --verify-tag

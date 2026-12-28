@@ -1,11 +1,11 @@
 <div align="center">
-  <img src="docs/media/banner.svg" width="100%" alt="StitchWindow · 把常用应用缝进同一个窗口" />
+  <img src="docs/media/banner.svg" width="100%" alt="WindowCollector · 把常用应用收进同一个窗口" />
   <p><a href="https://defensivesniper.github.io/StitchWindow/">原版产品站点</a> · <a href="#安装">安装</a> · <a href="#使用">使用</a> · <a href="#已知限制">已知限制</a> · <a href="#从源码构建">从源码构建</a></p>
 </div>
 
-> **原版来源声明**：本仓库基于 [DefensiveSniper/StitchWindow](https://github.com/DefensiveSniper/StitchWindow)（作者：[DefensiveSniper](https://github.com/DefensiveSniper)，[MIT 许可证](LICENSE)）进行二次开发与定制修改。原版产品站点与官方发布请访问 [defensivesniper.github.io/StitchWindow](https://defensivesniper.github.io/StitchWindow/)。
+> **原版来源声明**：**WindowCollector** 基于开源项目 [DefensiveSniper/StitchWindow](https://github.com/DefensiveSniper/StitchWindow)（作者：[DefensiveSniper](https://github.com/DefensiveSniper)，[MIT 许可证](LICENSE)）进行二次开发与定制修改。原版产品站点与官方发布请访问 [defensivesniper.github.io/StitchWindow](https://defensivesniper.github.io/StitchWindow/)。
 
-**StitchWindow** 把常用的 Mac 应用放进同一个窗口，点侧栏图标就能原地切换。
+**WindowCollector** 把常用的 Mac 应用放进同一个窗口，点侧栏图标就能原地切换。
 
 ![点击侧栏图标，在微信、钉钉、ChatGPT、飞书、QQ 和 Claude 之间切换](docs/media/switch.webp)
 
@@ -26,7 +26,7 @@
 
 需要 macOS 13 或更高版本，支持 Apple 芯片和 Intel Mac。
 
-1. 从 [Releases](../../releases) 下载 DMG，把 StitchWindow 拖进「应用程序」。
+1. 从 [Releases](../../releases) 下载 DMG，把 WindowCollector 拖进「应用程序」。
 2. 打开应用。安装包没有经过 Apple 公证，如果被拦截，到「系统设置 → 隐私与安全性」点「仍要打开」。
 3. 第一次打开时，可以先用几个练习窗口把常用操作走一遍，也可以跳过。
 4. 按提示授予「辅助功能」权限，然后点侧栏的「+」添加应用。
@@ -50,7 +50,7 @@
 
 ## 权限与隐私
 
-StitchWindow 只需要「辅助功能」权限，用来移动和切换窗口，并监听鼠标左键来识别标题栏双击和窗口拖放。它不读取其他应用的内存、文件或窗口画面，不需要屏幕录制权限。退出时会恢复被它隐藏的应用。
+WindowCollector 只需要「辅助功能」权限，用来移动和切换窗口，并监听鼠标左键来识别标题栏双击和窗口拖放。它不读取其他应用的内存、文件或窗口画面，不需要屏幕录制权限。退出时会恢复被它隐藏的应用。
 
 唯一的联网用途是检查更新：启动时和之后每天向 GitHub 查询一次最新版本，不发送使用数据，确认更新后才会下载安装包。可以在设置里关闭「自动检查更新」。
 

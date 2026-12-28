@@ -1,5 +1,5 @@
 #!/bin/bash
-# 构建 StitchWindow.app，并打成 zip 和 dmg，放在 dist/。
+# 构建 WindowCollector.app，并打成 zip 和 dmg，放在 dist/。
 #
 #   scripts/package.sh                 同时支持 Apple 芯片和 Intel
 #   ARCHS=arm64 scripts/package.sh     只构建一种架构，开发时更快
@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-name=StitchWindow
+name=WindowCollector
 app=dist/$name.app
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT

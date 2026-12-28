@@ -5,13 +5,13 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh-Hans</string>
 	<key>CFBundleExecutable</key>
-	<string>StitchWindow</string>
+	<string>WindowCollector</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.defensivesniper.stitchwindow</string>
+	<string>io.github.ryanjc0416.windowcollector</string>
 	<key>CFBundleName</key>
-	<string>StitchWindow</string>
+	<string>WindowCollector</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -25,6 +25,6 @@
 	<key>LSMultipleInstancesProhibited</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>Copyright © 2026 DefensiveSniper. MIT License.</string>
+	<string>Copyright © 2026 RyanJC0416 (based on StitchWindow by DefensiveSniper). MIT License.</string>
 </dict>
 </plist>
