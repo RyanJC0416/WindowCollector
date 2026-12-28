@@ -42,6 +42,65 @@ enum AppScanner {
         }
     }
 
+    struct InstalledApp: Sendable {
+        let id: String
+        let name: String
+        let aliases: [String]
+        let url: URL
+    }
+
+    /// 扫描 `/Applications`、`/System/Applications`、`~/Applications`（含两层子目录），过滤纯后台进程，应在后台队列调用。
+    static func installedApps(excluding hosted: Set<String>) -> [InstalledApp] {
+        let selfID = Bundle.main.bundleIdentifier
+        let fm = FileManager.default
+        let roots = [
+            URL(fileURLWithPath: "/Applications", isDirectory: true),
+            URL(fileURLWithPath: "/System/Applications", isDirectory: true),
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
+        ]
+        var seen = hosted
+        if let selfID { seen.insert(selfID) }
+        var result: [InstalledApp] = []
+
+        func scanFolder(_ folder: URL, depth: Int) {
+            guard depth <= 2,
+                  let entries = try? fm.contentsOfDirectory(
+                    at: folder,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                  ) else { return }
+            for url in entries {
+                if url.pathExtension.caseInsensitiveCompare("app") == .orderedSame {
+                    guard let bundle = Bundle(url: url),
+                          let id = bundle.bundleIdentifier, !id.isEmpty, !seen.contains(id) else { continue }
+                    let info = bundle.infoDictionary ?? [:]
+                    if isBackgroundOnly(info["LSUIElement"]) || isBackgroundOnly(info["LSBackgroundOnly"]) { continue }
+                    seen.insert(id)
+                    let rawDisplay = fm.displayName(atPath: url.path)
+                    let name = rawDisplay.hasSuffix(".app") ? String(rawDisplay.dropLast(4)) : rawDisplay
+                    let fileStem = url.deletingPathExtension().lastPathComponent
+                    let bundleName = info["CFBundleName"] as? String
+                    let displayName = info["CFBundleDisplayName"] as? String
+                    let aliases = Array(Set([fileStem, bundleName, displayName].compactMap { $0 }.filter { !$0.isEmpty && $0 != name }))
+                    result.append(InstalledApp(id: id, name: name, aliases: aliases, url: url))
+                } else if depth < 2,
+                          (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                    scanFolder(url, depth: depth + 1)
+                }
+            }
+        }
+
+        for root in roots { scanFolder(root, depth: 0) }
+        return result
+    }
+
+    private static func isBackgroundOnly(_ value: Any?) -> Bool {
+        if let bool = value as? Bool { return bool }
+        if let num = value as? NSNumber { return num.boolValue }
+        if let str = value as? String { return str == "1" || str.lowercased() == "true" }
+        return false
+    }
+
     /// 包含跨进程调用，应在后台队列执行。
     static func snapshots(of targets: [Target]) -> [AppSnapshot] {
         targets.map { AppSnapshot(bundleID: $0.bundleID, pid: $0.pid, window: window(of: $0)) }

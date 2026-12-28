@@ -100,18 +100,24 @@ final class HostPanelController {
         layout()
     }
 
-    /// 从新增按钮长出应用列表。`chooseOther` 在用户要选择未运行的应用时调用。
+    /// 从新增按钮长出应用列表（支持搜索 `/Applications` 中的应用）。`chooseOther` 在用户要选择其他目录应用时调用。
     func showAddPanel(chooseOther: @escaping () -> Void) {
         rail.revealAddButton()
         present(from: rail.add) { [rail, controller, panel] onClose in
-            AddPanel(
-                host: panel.frame, choices: AddPanel.candidates(excluding: controller.apps.map(\.id)), palette: .current(controller.preferences.theme),
+            let hostedIDs = controller.apps.map(\.id)
+            return AddPanel(
+                host: panel.frame,
+                choices: AddPanel.candidates(excluding: hostedIDs),
+                palette: .current(controller.preferences.theme),
                 rail: AddPanel.Rail(
                     button: { rail.center(of: rail.add) },
                     insert: { rail.insert($0, url: $1) },
                     land: { rail.land() }
                 ),
-                onChooseOther: chooseOther, onClose: onClose
+                showsSearch: true,
+                excludingForSearch: hostedIDs,
+                onChooseOther: chooseOther,
+                onClose: onClose
             )
         }
     }
@@ -142,6 +148,13 @@ final class HostPanelController {
             self?.rail.setHidden(false, cell)
             self?.growth = nil
             self?.controller.onEscape = nil
+            // 若是按 Esc/× 取消搜索面板且本应用仍处前台，顺手把焦点还给当前拼接的应用。
+            if NSApp.isActive {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.growth == nil, NSApp.isActive else { return }
+                    self.controller.returnFocus()
+                }
+            }
         }
         growth = opened
         controller.onEscape = { [weak opened] in opened?.close() }

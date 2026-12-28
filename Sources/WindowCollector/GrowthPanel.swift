@@ -1,12 +1,23 @@
 import AppKit
 import WindowCollectorCore
 
+/// 支持按需成为键盘焦点窗口的面板（无边框 NSPanel 默认无法接收键盘输入）。
+final class GrowthWindow: NSPanel {
+    var canAcceptKey = false
+    override var canBecomeKey: Bool { canAcceptKey }
+}
+
 /// 从侧栏按钮长出的面板里的内容。
 @MainActor
 protocol GrowthContent: NSView {
     /// 面板开始收回后不再响应点击。
     var isEnabled: Bool { get set }
     var preferredHeight: CGFloat { get }
+    func focusSearchIfNeeded()
+}
+
+extension GrowthContent {
+    func focusSearchIfNeeded() {}
 }
 
 /// 从侧栏按钮向右长出的面板。
@@ -16,7 +27,7 @@ protocol GrowthContent: NSView {
 class GrowthPanel {
     private static let shadowRoom: CGFloat = 40
 
-    let panel: NSPanel
+    let panel: GrowthWindow
     let view: GrowthView
     let content: GrowthContent
     private let width: CGFloat
@@ -36,6 +47,7 @@ class GrowthPanel {
     /// `button` 返回按钮中心的屏幕坐标。
     init(
         title: String, host: NSRect, palette: Palette, width: CGFloat, content: GrowthContent, showsPlus: Bool,
+        acceptsKey: Bool = false, maxHeight: CGFloat? = nil,
         button anchor: @escaping () -> CGPoint, onClose: @escaping () -> Void
     ) {
         self.width = width
@@ -48,7 +60,9 @@ class GrowthPanel {
             x: host.minX, y: host.minY - room, width: Metrics.railWidth + width + room, height: host.height + room * 2
         )
         view = GrowthView(frame: NSRect(origin: .zero, size: frame.size), palette: palette, showsPlus: showsPlus)
-        panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel = GrowthWindow(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.canAcceptKey = acceptsKey
+        panel.becomesKeyOnlyIfNeeded = !acceptsKey
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -61,7 +75,8 @@ class GrowthPanel {
         panel.contentView = view
 
         let button = CGPoint(x: anchor().x - frame.minX, y: frame.maxY - anchor().y)
-        let height = min(content.preferredHeight, host.height - 20)
+        let cap = min(host.height - 20, maxHeight ?? (host.height - 20))
+        let height = min(content.preferredHeight, cap)
         // 尽量让按钮靠近面板下部，同时不超出底板。
         let lowest = room + host.height - 10 - height
         let highest = room + 10
@@ -80,7 +95,13 @@ class GrowthPanel {
     func open() {
         panel.appearance = view.palette.isDark ? NSAppearance(named: .darkAqua) : NSAppearance(named: .aqua)
         advance(by: 0)
-        panel.orderFrontRegardless()
+        if panel.canAcceptKey {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+            content.focusSearchIfNeeded()
+        } else {
+            panel.orderFrontRegardless()
+        }
         clock.start()
         // 点到面板以外的任何地方都收回，点击本身照常生效。
         monitors = [
@@ -117,6 +138,7 @@ class GrowthPanel {
         clock.stop()
         monitors.forEach(NSEvent.removeMonitor)
         willClose()
+        if panel.isKeyWindow { panel.resignKey() }
         panel.orderOut(nil)
         onClose()
     }
