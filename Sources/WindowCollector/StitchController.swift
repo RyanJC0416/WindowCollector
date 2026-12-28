@@ -80,6 +80,7 @@ final class StitchController {
     /// 串行切换事务：每次主动切换自增代次并取消上一次未完成的切换，确保永不乱序、永不先藏旧窗导致全部消失。
     private var switchGeneration = 0
     private var switchTask: Task<Void, Never>?
+    private var adoptTask: Task<Void, Never>?
     private var switchingTargetID: String?
     private var switchingPreviousPID: pid_t?
     private var isSwitching: Bool { switchTask != nil }
@@ -190,6 +191,8 @@ final class StitchController {
         switchGeneration += 1
         switchTask?.cancel()
         switchTask = nil
+        adoptTask?.cancel()
+        adoptTask = nil
         switchingTargetID = nil
         switchingPreviousPID = nil
     }
@@ -376,6 +379,19 @@ final class StitchController {
     private func reconcileActive() {
         if isDraggingHost, NSEvent.pressedMouseButtons & 1 == 0 { hostDrag = nil }
         guard !isSwitching, !isDraggingWindow else { return }
+
+        // 兜底自愈：若用户通过 Dock / ⌘Tab / Spotlight 切到了本组内其他应用而错过通知或唤醒延迟，自动同步侧栏与底板。
+        if adoptTask == nil,
+           let front = NSWorkspace.shared.frontmostApplication, !front.isHidden,
+           let frontID = front.bundleIdentifier, frontID != activeID,
+           apps.contains(where: { $0.id == frontID }) {
+            let protected = coordinator?.protectedPIDs(excluding: self) ?? []
+            if !protected.contains(front.processIdentifier) {
+                adoptExternalActivation(id: frontID, pid: front.processIdentifier)
+                return
+            }
+        }
+
         guard let activeID, let snapshot = snapshots[activeID] else { return }
         guard let app = NSRunningApplication(processIdentifier: snapshot.pid), !app.isTerminated, !app.isHidden,
               snapshot.window != nil else {
@@ -764,7 +780,7 @@ final class StitchController {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.isSwitching,
                   let front = NSWorkspace.shared.frontmostApplication,
-                  front.processIdentifier == pid, !front.isHidden else { return }
+                  front.processIdentifier == pid else { return }
             guard let id = front.bundleIdentifier, self.apps.contains(where: { $0.id == id }) else {
                 self.reconcileActive()
                 return
@@ -773,10 +789,12 @@ final class StitchController {
             if let protected = self.coordinator?.protectedPIDs(excluding: self), protected.contains(pid), id != self.activeID {
                 return
             }
-            if id == self.activeID, self.snapshots[id]?.window != nil {
+            if id == self.activeID, self.snapshots[id]?.window != nil, !front.isHidden {
                 self.coordinator?.markFocused(self)
                 self.orderHost()
                 self.hideOtherHostedApps(except: id)
+                self.refreshAppRunStates()
+                self.delegate?.stitchDidChange()
                 return
             }
             self.adoptExternalActivation(id: id, pid: pid)
@@ -784,31 +802,53 @@ final class StitchController {
     }
 
     private func adoptExternalActivation(id: String, pid: pid_t) {
+        adoptTask?.cancel()
         rememberCurrentSize()
-        if let existing = snapshots[id], existing.pid == pid, let window = existing.window, !window.isFullScreen {
-            coordinator?.clearHiddenByUs(pid)
+        // 先立即更新侧栏选中态，让 Dock 切换时侧栏高亮零延迟跟手，再在后台轮询拿鲜活窗口完成对齐贴合。
+        coordinator?.clearHiddenByUs(pid)
+        coordinator?.markFocused(self)
+        if let existing = snapshots[id], existing.pid == pid, let window = existing.window,
+           !window.isFullScreen,
+           NSRunningApplication(processIdentifier: pid)?.isHidden == false {
             activeID = id
             alignAndAttach(window, id: id, pid: pid)
+            refreshAppRunStates()
             delegate?.stitchDidChange()
             return
         }
-        Task { @MainActor [weak self] in
-            guard let self, !self.isSwitching else { return }
-            let fresh = await Task.detached(priority: .userInitiated) {
-                AppScanner.snapshot(bundleID: id, pid: pid, current: nil)
-            }.value
-            guard !self.isSwitching,
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                  let window = fresh.window else { return }
-            self.snapshots[id] = fresh
-            self.coordinator?.clearHiddenByUs(pid)
-            self.activeID = id
-            if window.isFullScreen {
-                self.hideHost()
-            } else {
-                self.alignAndAttach(window, id: id, pid: pid)
+        activeID = id
+        refreshAppRunStates()
+        delegate?.stitchDidChange()
+
+        adoptTask = Task { @MainActor [weak self] in
+            defer { self?.adoptTask = nil }
+            let deadline = Date(timeIntervalSinceNow: 1.8)
+            while Date() < deadline {
+                guard let self, !Task.isCancelled, !self.isSwitching else { return }
+                guard let front = NSWorkspace.shared.frontmostApplication,
+                      front.processIdentifier == pid else { return }
+                if !front.isHidden {
+                    let fresh = await Task.detached(priority: .userInitiated) {
+                        AppScanner.snapshot(bundleID: id, pid: pid, current: nil)
+                    }.value
+                    guard !Task.isCancelled, !self.isSwitching,
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                    if let window = fresh.window {
+                        self.snapshots[id] = fresh
+                        self.coordinator?.clearHiddenByUs(pid)
+                        self.activeID = id
+                        if window.isFullScreen {
+                            self.hideHost()
+                        } else {
+                            self.alignAndAttach(window, id: id, pid: pid)
+                        }
+                        self.refreshAppRunStates()
+                        self.delegate?.stitchDidChange()
+                        return
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 30_000_000)
             }
-            self.delegate?.stitchDidChange()
         }
     }
 
