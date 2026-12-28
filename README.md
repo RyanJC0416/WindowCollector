@@ -1,7 +1,9 @@
 <div align="center">
   <img src="docs/media/banner.svg" width="100%" alt="StitchWindow · 把常用应用缝进同一个窗口" />
-  <p><a href="https://defensivesniper.github.io/StitchWindow/">产品站点</a> · <a href="#安装">安装</a> · <a href="#使用">使用</a> · <a href="#已知限制">已知限制</a> · <a href="#从源码构建">从源码构建</a></p>
+  <p><a href="https://defensivesniper.github.io/StitchWindow/">原版产品站点</a> · <a href="#安装">安装</a> · <a href="#使用">使用</a> · <a href="#已知限制">已知限制</a> · <a href="#从源码构建">从源码构建</a></p>
 </div>
+
+> **原版来源声明**：本仓库基于 [DefensiveSniper/StitchWindow](https://github.com/DefensiveSniper/StitchWindow)（作者：[DefensiveSniper](https://github.com/DefensiveSniper)，[MIT 许可证](LICENSE)）进行二次开发与定制修改。原版产品站点与官方发布请访问 [defensivesniper.github.io/StitchWindow](https://defensivesniper.github.io/StitchWindow/)。
 
 **StitchWindow** 把常用的 Mac 应用放进同一个窗口，点侧栏图标就能原地切换。
 
@@ -65,9 +67,10 @@ scripts/package.sh
 
 实现细节见[台前调度分组与恢复](docs/StageManager.md)和[响应时间](docs/Benchmarks.md)。
 
-## 许可和友情链接
+## 许可和原版来源
 
-本项目采用 [MIT 许可证](LICENSE)。
+本项目基于原版 [DefensiveSniper/StitchWindow](https://github.com/DefensiveSniper/StitchWindow)（Copyright (c) 2026 DefensiveSniper）二次开发，继续沿用 [MIT 许可证](LICENSE)。
 
+- [StitchWindow（原版仓库）](https://github.com/DefensiveSniper/StitchWindow)：原作者 DefensiveSniper 发布的原始项目。
 - [Focus Window](https://github.com/Oct1AtJoe/FocusWindow)：StitchWindow 产品形态的灵感来源。
 - [LINUX DO](https://linux.do/)
