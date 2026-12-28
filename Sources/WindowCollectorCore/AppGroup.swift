@@ -9,6 +9,10 @@ public struct AppGroup: Codable, Equatable, Identifiable, Sendable {
     public var colorHex: Int
     public var apps: [HostedAppEntry]
     public var sharedWindowSize: CGSize?
+    /// 该分组窗口上次所在的左上角坐标（AX 屏幕坐标系），重启或切回时原位恢复。
+    public var sharedOrigin: CGPoint?
+    /// 该分组上次活跃的应用 Bundle ID，重启或切回时优先恢复到它。
+    public var lastActiveAppID: String?
 
     public static let defaultID = "default"
 
@@ -45,6 +49,8 @@ public struct AppGroup: Codable, Equatable, Identifiable, Sendable {
         case id, name, symbol, apps
         case colorHex = "color_hex"
         case sharedWindowSize = "shared_window_size"
+        case sharedOrigin = "shared_origin"
+        case lastActiveAppID = "last_active_app_id"
     }
 
     public init(
@@ -53,7 +59,9 @@ public struct AppGroup: Codable, Equatable, Identifiable, Sendable {
         symbol: String = "sparkles",
         colorHex: Int = 0x5B8CFF,
         apps: [HostedAppEntry] = [],
-        sharedWindowSize: CGSize? = nil
+        sharedWindowSize: CGSize? = nil,
+        sharedOrigin: CGPoint? = nil,
+        lastActiveAppID: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -61,6 +69,8 @@ public struct AppGroup: Codable, Equatable, Identifiable, Sendable {
         self.colorHex = colorHex
         self.apps = apps
         self.sharedWindowSize = sharedWindowSize
+        self.sharedOrigin = sharedOrigin
+        self.lastActiveAppID = lastActiveAppID
     }
 
     public init(from decoder: Decoder) throws {
@@ -75,6 +85,12 @@ public struct AppGroup: Codable, Equatable, Identifiable, Sendable {
         } else {
             sharedWindowSize = nil
         }
+        if let origin = try? c.decode(CGPoint.self, forKey: .sharedOrigin), origin.x.isFinite, origin.y.isFinite {
+            sharedOrigin = origin
+        } else {
+            sharedOrigin = nil
+        }
+        lastActiveAppID = (try? c.decode(String.self, forKey: .lastActiveAppID)).flatMap { $0.isEmpty ? nil : $0 }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -85,6 +101,8 @@ public struct AppGroup: Codable, Equatable, Identifiable, Sendable {
         try c.encode(colorHex, forKey: .colorHex)
         try c.encode(apps, forKey: .apps)
         try c.encodeIfPresent(sharedWindowSize, forKey: .sharedWindowSize)
+        try c.encodeIfPresent(sharedOrigin, forKey: .sharedOrigin)
+        try c.encodeIfPresent(lastActiveAppID, forKey: .lastActiveAppID)
     }
 }
 

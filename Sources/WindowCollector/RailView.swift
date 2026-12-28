@@ -221,24 +221,21 @@ final class AppCell: RailCell {
         ring.strokeColor = groupAccent.cgColor
         ring.isHidden = !isActive
 
-        // 底部极简状态标识：当前活跃 = 亮绿小胶囊；后台运行 = Dock 风格小圆点；未运行 = 隐藏。
+        // 底部极简状态圆点（放在蓝框正下方外侧，绝不压框）：
+        // 运行中 = 绿点；后台运行中（无窗口/驻留） = 琥珀点；未运行 = 隐藏。
         statusIndicator.contentsScale = contentScale
+        let dotRect = CGRect(x: tile.bounds.midX - 2.5, y: tile.bounds.maxY + 1.5, width: 5, height: 5)
         switch app.runState {
         case .stopped:
             statusIndicator.isHidden = true
-        case .active:
+        case .running:
             statusIndicator.isHidden = false
-            let pill = CGRect(x: tile.bounds.midX - 6, y: tile.bounds.maxY - 2, width: 12, height: 3.5)
-            statusIndicator.path = CGPath(roundedRect: pill, cornerWidth: 1.75, cornerHeight: 1.75, transform: nil)
+            statusIndicator.path = CGPath(ellipseIn: dotRect, transform: nil)
             statusIndicator.fillColor = NSColor.hex(0x34C759).cgColor
         case .background:
             statusIndicator.isHidden = false
-            let dot = CGRect(x: tile.bounds.midX - 2.25, y: tile.bounds.maxY - 2.5, width: 4.5, height: 4.5)
-            statusIndicator.path = CGPath(ellipseIn: dot, transform: nil)
-            let dotColor = palette.isDark
-                ? NSColor.white.withAlphaComponent(0.62)
-                : NSColor.black.withAlphaComponent(0.38)
-            statusIndicator.fillColor = dotColor.cgColor
+            statusIndicator.path = CGPath(ellipseIn: dotRect, transform: nil)
+            statusIndicator.fillColor = NSColor.hex(0xFF9F0A).cgColor
         }
 
         // 与 macOS Dock 保持一致的右上角通知红标 / 红点。
@@ -989,14 +986,14 @@ final class RailView: PlateView {
         let menu = NSMenu()
         guard let app = controller.apps.first(where: { $0.id == id }) else { return menu }
 
-        // 顶部状态栏：清晰标示运行中 / 后台运行中 / 未运行。
+        // 顶部状态栏：清晰标示运行中 / 后台运行中 / 未运行（与是否选中无关）。
         let statusItem = NSMenuItem(title: "\(app.name) · \(app.runState.statusLabel)", action: nil, keyEquivalent: "")
         statusItem.isEnabled = false
         switch app.runState {
-        case .active:
+        case .running:
             statusItem.image = NSImage.symbol("circle.fill", size: 8, color: NSColor.hex(0x34C759))
         case .background:
-            statusItem.image = NSImage.symbol("circle.lefthalf.filled", size: 9, color: palette.secondaryText)
+            statusItem.image = NSImage.symbol("circle.lefthalf.filled", size: 9, color: NSColor.hex(0xFF9F0A))
         case .stopped:
             statusItem.image = NSImage.symbol("circle", size: 8, color: palette.secondaryText.withAlphaComponent(0.6))
         }
@@ -1006,11 +1003,12 @@ final class RailView: PlateView {
         switch app.runState {
         case .stopped:
             menu.addItem(ActionItem("启动应用") { [weak self] in self?.controller.activate(id) })
-        case .active:
-            menu.addItem(ActionItem("隐藏到后台") { [weak self] in self?.controller.hideApp(id) })
-            addQuitItems(to: menu, id: id)
-        case .background:
-            menu.addItem(ActionItem("切换到此应用") { [weak self] in self?.controller.activate(id) })
+        case .running, .background:
+            if controller.activeID == id {
+                menu.addItem(ActionItem("隐藏到后台") { [weak self] in self?.controller.hideApp(id) })
+            } else {
+                menu.addItem(ActionItem("切换到此应用") { [weak self] in self?.controller.activate(id) })
+            }
             addQuitItems(to: menu, id: id)
         }
 

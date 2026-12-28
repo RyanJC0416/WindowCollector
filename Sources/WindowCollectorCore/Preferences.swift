@@ -12,6 +12,8 @@ public struct Preferences: Equatable, Sendable {
     public var groups: [AppGroup] = [AppGroup.defaultGroup]
     /// 主窗口当前选中的分组 ID。
     public var activeGroupID: String = AppGroup.defaultID
+    /// 已分离为独立并行窗口运行的分组 ID 列表，重启应用时自动恢复。
+    public var detachedGroupIDs: [String] = []
     public var shortcuts = ShortcutTable.standard
     public var checksForUpdates = true
     public var sharesUsage = true
@@ -64,6 +66,7 @@ extension Preferences: Codable {
     private enum Key: String, CodingKey {
         case theme, shortcuts, groups
         case activeGroupID = "active_group_id"
+        case detachedGroupIDs = "detached_group_ids"
         case hostedApps = "hosted_apps"
         case sharedWindowSize = "shared_window_size"
         case checksForUpdates = "checks_for_updates"
@@ -84,6 +87,11 @@ extension Preferences: Codable {
                 activeGroupID = savedActive
             } else {
                 activeGroupID = decodedGroups[0].id
+            }
+            if let savedDetached = try? fields.decode([String].self, forKey: .detachedGroupIDs) {
+                let validIDs = Set(decodedGroups.map(\.id))
+                var seen = Set([activeGroupID])
+                detachedGroupIDs = savedDetached.filter { validIDs.contains($0) && seen.insert($0).inserted }
             }
         } else {
             // 兼容旧版单组配置：将原有 hosted_apps 与 shared_window_size 无损迁入默认分组。
@@ -118,6 +126,7 @@ extension Preferences: Codable {
         try fields.encode(theme, forKey: .theme)
         try fields.encode(groups, forKey: .groups)
         try fields.encode(activeGroupID, forKey: .activeGroupID)
+        if !detachedGroupIDs.isEmpty { try fields.encode(detachedGroupIDs, forKey: .detachedGroupIDs) }
         if !checksForUpdates { try fields.encode(false, forKey: .checksForUpdates) }
         if !sharesUsage { try fields.encode(false, forKey: .sharesUsage) }
         try fields.encodeIfPresent(usagePing, forKey: .usagePing)

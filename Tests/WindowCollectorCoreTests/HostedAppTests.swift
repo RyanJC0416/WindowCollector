@@ -23,12 +23,11 @@ final class HostedAppTests: XCTestCase {
     }
 
     func testRunStateLabels() {
-        XCTAssertEqual(AppRunState.active.statusLabel, "运行中")
-        XCTAssertEqual(AppRunState.background(hidden: false).statusLabel, "后台运行中")
-        XCTAssertEqual(AppRunState.background(hidden: true).statusLabel, "后台运行中（已隐藏）")
+        XCTAssertEqual(AppRunState.running.statusLabel, "运行中")
+        XCTAssertEqual(AppRunState.background.statusLabel, "后台运行中")
         XCTAssertEqual(AppRunState.stopped.statusLabel, "未运行")
-        XCTAssertTrue(AppRunState.active.isRunning)
-        XCTAssertTrue(AppRunState.background(hidden: true).isRunning)
+        XCTAssertTrue(AppRunState.running.isRunning)
+        XCTAssertTrue(AppRunState.background.isRunning)
         XCTAssertFalse(AppRunState.stopped.isRunning)
     }
 

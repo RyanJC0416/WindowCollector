@@ -29,18 +29,26 @@ final class AppGroupTests: XCTestCase {
         prefs.groups = [
             AppGroup(id: "ai", name: "AI", symbol: "sparkles", colorHex: 0x5B8CFF,
                      apps: [HostedAppEntry(bundleID: "a", path: "/a.app")],
-                     sharedWindowSize: CGSize(width: 1400, height: 900)),
+                     sharedWindowSize: CGSize(width: 1400, height: 900),
+                     sharedOrigin: CGPoint(x: 1303, y: -1402),
+                     lastActiveAppID: "a"),
             AppGroup(id: "chat", name: "聊天", symbol: "bubble.left.and.bubble.right.fill", colorHex: 0x34C759,
                      apps: [HostedAppEntry(bundleID: "w", path: "/w.app")],
-                     sharedWindowSize: CGSize(width: 1000, height: 800))
+                     sharedWindowSize: CGSize(width: 1000, height: 800),
+                     sharedOrigin: CGPoint(x: 88, y: 38),
+                     lastActiveAppID: "w")
         ]
-        prefs.activeGroupID = "chat"
+        prefs.activeGroupID = "ai"
+        prefs.detachedGroupIDs = ["chat", "ai", "missing", "chat"]
 
         let encoded = try JSONEncoder().encode(prefs)
         let decoded = try JSONDecoder().decode(Preferences.self, from: encoded)
-        XCTAssertEqual(decoded, prefs)
-        XCTAssertEqual(decoded.hostedApps.map(\.bundleID), ["w"])
-        XCTAssertEqual(decoded.sharedWindowSize, CGSize(width: 1000, height: 800))
+        XCTAssertEqual(decoded.groups, prefs.groups)
+        XCTAssertEqual(decoded.activeGroupID, "ai")
+        // 自动过滤掉主窗口已打开的组、重复项和不存在的组 ID。
+        XCTAssertEqual(decoded.detachedGroupIDs, ["chat"])
+        XCTAssertEqual(decoded.hostedApps.map(\.bundleID), ["a"])
+        XCTAssertEqual(decoded.sharedWindowSize, CGSize(width: 1400, height: 900))
     }
 
     func testNextGroupSkipsOccupiedParallelWindows() {

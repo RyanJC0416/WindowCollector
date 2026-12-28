@@ -77,7 +77,7 @@ final class AddPanel: GrowthPanel {
         )
         list.onPick = { [weak self] app, icon in self?.pick(app, from: icon) }
         list.onChooseOther = { [weak self] in
-            self?.close()
+            self?.dismissImmediately()
             onChooseOther?()
         }
         list.onCancel = { [weak self] in self?.close() }

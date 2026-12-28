@@ -7,8 +7,9 @@ import UniformTypeIdentifiers
 final class DialogPresenter: NSObject, NSWindowDelegate {
     private let coordinator: WorkspaceCoordinator
     private var window: NSWindow?
+    private weak var openPanel: NSOpenPanel?
     private var settingsView: SettingsView?
-    var isPresenting: Bool { window != nil }
+    var isPresenting: Bool { window != nil || openPanel != nil }
     /// 从设置里重看开场引导。
     var onPractice: () -> Void = {}
     private var returnsFocus = true
@@ -19,15 +20,27 @@ final class DialogPresenter: NSObject, NSWindowDelegate {
 
     /// 用系统的文件选择窗口挑一个应用，适合不在常见应用程序目录里的应用。
     func chooseApp(into target: StitchController? = nil) {
+        if let existing = openPanel, existing.isVisible {
+            NSApp.activate(ignoringOtherApps: true)
+            existing.level = .floating
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.application]
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.level = .floating
+        openPanel = panel
         NSApp.activate(ignoringOtherApps: true)
         let destination = target ?? coordinator.activeController
-        panel.begin { [coordinator] response in
+        panel.begin { [weak self, coordinator] response in
+            self?.openPanel = nil
             if response == .OK, let url = panel.url { destination?.add(url, opening: false) }
             coordinator.returnFocus()
         }
+        // `NSOpenPanel.begin` 会重置默认层级，在启动后显式拉到浮动层并置前。
+        panel.level = .floating
+        panel.makeKeyAndOrderFront(nil)
     }
 
     func showSettings() {

@@ -276,7 +276,7 @@ final class GroupPanel: GrowthPanel {
             actions.onDetach(id, point)
         }
         list.onCloseDetached = { [weak self] id in
-            self?.close()
+            self?.dismissImmediately()
             actions.onCloseDetached(id)
         }
         list.onCreate = { [weak self] name, symbol, color in
@@ -288,10 +288,14 @@ final class GroupPanel: GrowthPanel {
             actions.onUpdate(id, name, symbol, color)
         }
         list.onDelete = { [weak self] id in
-            self?.close()
+            self?.dismissImmediately()
             actions.onDelete(id)
         }
         list.onCancel = { [weak self] in self?.close() }
+    }
+
+    override func willClose() {
+        contentList.cancelActiveDrag()
     }
 
     func openEditorForCurrentGroup() {
@@ -398,7 +402,14 @@ private final class GroupListView: NSView, GrowthContent, NSTextFieldDelegate {
         }
     }
 
+    func cancelActiveDrag() {
+        let preview = activePreview
+        activePreview = nil
+        preview?.finish()
+    }
+
     func beginCreating() {
+        guard isEnabled else { return }
         let usedColors = Set(groups.map(\.colorHex))
         selectedColor = AppGroup.presetColors.first { !usedColors.contains($0) }
             ?? AppGroup.presetColors[groups.count % AppGroup.presetColors.count]
@@ -450,16 +461,33 @@ private final class GroupListView: NSView, GrowthContent, NSTextFieldDelegate {
                 canDelete: groups.count > 1,
                 palette: palette
             )
-            row.onSelect = { [weak self] in self?.onSelect?(group.id) }
-            row.onDetachButton = { [weak self] in self?.onDetach?(group.id, nil) }
-            row.onCloseDetached = { [weak self] in self?.onCloseDetached?(group.id) }
-            row.onEdit = { [weak self] in self?.beginEditing(group) }
-            row.onDelete = { [weak self] in self?.onDelete?(group.id) }
+            row.onSelect = { [weak self] in
+                guard let self, self.isEnabled else { return }
+                self.onSelect?(group.id)
+            }
+            row.onDetachButton = { [weak self] in
+                guard let self, self.isEnabled else { return }
+                self.onDetach?(group.id, nil)
+            }
+            row.onCloseDetached = { [weak self] in
+                guard let self, self.isEnabled else { return }
+                self.onCloseDetached?(group.id)
+            }
+            row.onEdit = { [weak self] in
+                guard let self, self.isEnabled else { return }
+                self.beginEditing(group)
+            }
+            row.onDelete = { [weak self] in
+                guard let self, self.isEnabled else { return }
+                self.onDelete?(group.id)
+            }
             row.onDragMove = { [weak self] screenPoint in
-                self?.handleRowDragMove(group: group, screenPoint: screenPoint)
+                guard let self, self.isEnabled else { return }
+                self.handleRowDragMove(group: group, screenPoint: screenPoint)
             }
             row.onDragEnd = { [weak self] screenPoint in
-                self?.handleRowDragEnd(group: group, screenPoint: screenPoint)
+                guard let self, self.isEnabled else { return }
+                self.handleRowDragEnd(group: group, screenPoint: screenPoint)
             }
             listDoc.addSubview(row)
             return row
@@ -544,6 +572,7 @@ private final class GroupListView: NSView, GrowthContent, NSTextFieldDelegate {
     }
 
     private func submitEditor() {
+        guard isEnabled else { return }
         let raw = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackName = AppGroup.presetSymbols.first(where: { $0.symbol == selectedSymbol })?.label ?? "新分组"
         let name = raw.isEmpty ? fallbackName : raw

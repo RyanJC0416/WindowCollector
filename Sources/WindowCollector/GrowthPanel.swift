@@ -127,6 +127,13 @@ class GrowthPanel {
         clock.start()
     }
 
+    /// 无动画立即收起并释放事件监听与窗口，避免宿主销毁时产生屏幕残留。
+    func dismissImmediately() {
+        isOpening = false
+        content.isEnabled = false
+        finish()
+    }
+
     /// 底板移动、隐藏或改变大小时，位置不再成立。
     func hostChanged(to frame: NSRect?) {
         guard let frame, frame.isClose(to: hostFrame, within: 1) else { return finish() }

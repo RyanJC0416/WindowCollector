@@ -93,6 +93,18 @@ final class HostPanelController {
         plate.addSubview(welcome)
     }
 
+    /// 彻底销毁本底板及其附属浮层（抽屉、悬停标签、拖拽预览），确保删除/关闭分组零残留。
+    func teardown() {
+        growth?.dismissImmediately()
+        growth = nil
+        rail.cancelActiveDrag()
+        rail.nameTag.close()
+        panel.onRightMouseDown = nil
+        panel.onCellMouseUp = nil
+        panel.isBacking = { false }
+        panel.orderOut(nil)
+    }
+
     func reload() {
         let palette = Palette.current(controller.preferences.theme)
         panel.appearance = controller.preferences.theme.appearance
@@ -105,16 +117,19 @@ final class HostPanelController {
     /// 从新增按钮长出应用列表（支持搜索 `/Applications` 中的应用）。`chooseOther` 在用户要选择其他目录应用时调用。
     func showAddPanel(chooseOther: @escaping () -> Void) {
         rail.revealAddButton()
-        present(from: rail.add) { [rail, controller, panel] onClose in
+        present(from: rail.add) { [weak rail, weak controller, weak panel] onClose in
+            guard let rail, let controller, let panel else {
+                fatalError("HostPanelController deallocated while creating AddPanel")
+            }
             let hostedIDs = controller.apps.map(\.id)
             return AddPanel(
                 host: panel.frame,
                 choices: AddPanel.candidates(excluding: hostedIDs),
                 palette: .current(controller.preferences.theme),
                 rail: AddPanel.Rail(
-                    button: { rail.center(of: rail.add) },
-                    insert: { rail.insert($0, url: $1) },
-                    land: { rail.land() }
+                    button: { [weak rail] in rail.map { $0.center(of: $0.add) } ?? .zero },
+                    insert: { [weak rail] in rail?.insert($0, url: $1) },
+                    land: { [weak rail] in rail?.land() }
                 ),
                 showsSearch: true,
                 excludingForSearch: hostedIDs,
@@ -127,17 +142,20 @@ final class HostPanelController {
     /// 从更新按钮长出新版本的说明。
     func showUpdate() {
         guard case .available(let release) = controller.updates.state else { return }
-        present(from: rail.update) { [rail, controller, panel] onClose in
+        present(from: rail.update) { [weak rail, weak controller, weak panel] onClose in
+            guard let rail, let controller, let panel else {
+                fatalError("HostPanelController deallocated while creating UpdateCard")
+            }
             let palette = Palette.current(controller.preferences.theme)
             let card = UpdateCard(release: release, problem: controller.updates.problem, palette: palette)
             let opened = GrowthPanel(
                 title: "更新", host: panel.frame, palette: palette, width: UpdateCard.width, content: card, showsPlus: false,
-                button: { rail.center(of: rail.update) }, onClose: onClose
+                button: { [weak rail] in rail.map { $0.center(of: $0.update) } ?? .zero }, onClose: onClose
             )
             card.onLater = { [weak opened] in opened?.close() }
-            card.onInstall = { [weak opened] in
+            card.onInstall = { [weak opened, weak controller] in
                 opened?.close()
-                controller.updates.install()
+                controller?.updates.install()
             }
             return opened
         }
@@ -148,21 +166,39 @@ final class HostPanelController {
     /// 从顶部组徽章长出分组管理抽屉（切换、拖出独立窗口、新建/编辑/删除）。
     func showGroupPanel(initialMode: GroupPanelMode = .list) {
         guard let coordinator = controller.coordinator else { return }
-        present(hiding: nil) { [rail, controller, panel, coordinator] onClose in
+        present(hiding: nil) { [weak rail, weak controller, weak panel, weak coordinator] onClose in
+            guard let rail, let controller, let panel, let coordinator else {
+                fatalError("HostPanelController deallocated while creating GroupPanel")
+            }
             let opened = GroupPanel(
                 host: panel.frame,
                 groups: coordinator.groups,
                 currentGroupID: controller.groupID,
                 openElsewhereIDs: coordinator.openGroupIDs(excluding: controller),
                 palette: .current(controller.preferences.theme),
-                button: { rail.groupBadge.badgeCenterInScreen },
+                button: { [weak rail] in rail?.groupBadge.badgeCenterInScreen ?? .zero },
                 actions: GroupPanel.Actions(
-                    onSelect: { coordinator.selectGroup($0, in: controller) },
-                    onDetach: { coordinator.detachGroup($0, from: controller, at: $1) },
-                    onCloseDetached: { coordinator.closeDetachedGroup($0, switchInto: controller) },
-                    onCreate: { coordinator.createGroup(name: $0, symbol: $1, colorHex: $2, in: controller) },
-                    onUpdate: { coordinator.updateGroup(id: $0, name: $1, symbol: $2, colorHex: $3) },
-                    onDelete: { coordinator.deleteGroup(id: $0) }
+                    onSelect: { [weak coordinator, weak controller] id in
+                        guard let coordinator, let controller else { return }
+                        coordinator.selectGroup(id, in: controller)
+                    },
+                    onDetach: { [weak coordinator, weak controller] id, point in
+                        guard let coordinator, let controller else { return }
+                        coordinator.detachGroup(id, from: controller, at: point)
+                    },
+                    onCloseDetached: { [weak coordinator, weak controller] id in
+                        coordinator?.closeDetachedGroup(id, switchInto: controller)
+                    },
+                    onCreate: { [weak coordinator, weak controller] name, symbol, color in
+                        guard let coordinator, let controller else { return }
+                        coordinator.createGroup(name: name, symbol: symbol, colorHex: color, in: controller)
+                    },
+                    onUpdate: { [weak coordinator] id, name, symbol, color in
+                        coordinator?.updateGroup(id: id, name: name, symbol: symbol, colorHex: color)
+                    },
+                    onDelete: { [weak coordinator] id in
+                        coordinator?.deleteGroup(id: id)
+                    }
                 ),
                 onClose: onClose
             )
@@ -187,10 +223,15 @@ final class HostPanelController {
             else { self?.rail.groupBadge.alphaValue = 1 }
             self?.growth = nil
             self?.controller.onEscape = nil
-            // 若是按 Esc/× 取消搜索或分组面板且本应用仍处前台，顺手把焦点还给当前拼接的应用。
+            // 若是按 Esc/× 取消搜索或分组面板且本应用仍处前台，顺手把焦点还给当前拼接的应用；
+            // 若此时已弹出设置窗或系统文件选择框（NSOpenPanel），绝不回切焦点盖住弹窗。
             if NSApp.isActive {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.growth == nil, NSApp.isActive else { return }
+                    let hasOtherDialog = NSApp.windows.contains { win in
+                        win.isVisible && (win is NSOpenPanel || win.level == .floating || win.level == .modalPanel)
+                    }
+                    guard !hasOtherDialog else { return }
                     self.controller.returnFocus()
                 }
             }

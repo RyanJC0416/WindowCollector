@@ -16,14 +16,14 @@ public struct HostedAppEntry: Codable, Equatable, Sendable {
     }
 }
 
-/// 应用当前的运行态，用于在侧栏图标与右键菜单中清晰展示。
+/// 应用自身的运行态（与是否为当前选中窗口无关）：运行中 / 后台运行中 / 未运行。
 public enum AppRunState: Equatable, Sendable {
-    /// 未运行（已关闭）。
+    /// 未运行（进程未启动或已退出）。
     case stopped
-    /// 后台运行中（区分是否被隐藏）。
-    case background(hidden: Bool)
-    /// 运行中且为当前分组窗口的活跃前台应用。
-    case active
+    /// 后台运行中（进程在跑，但已关闭窗口/最小化/用户手动隐藏）。
+    case background
+    /// 运行中（进程正在运行且有存活窗口，无论当前是否在前台显示）。
+    case running
 
     public var isRunning: Bool {
         if case .stopped = self { return false }
@@ -32,9 +32,8 @@ public enum AppRunState: Equatable, Sendable {
 
     public var statusLabel: String {
         switch self {
-        case .active: return "运行中"
-        case .background(hidden: true): return "后台运行中（已隐藏）"
-        case .background(hidden: false): return "后台运行中"
+        case .running: return "运行中"
+        case .background: return "后台运行中"
         case .stopped: return "未运行"
         }
     }
@@ -89,7 +88,7 @@ public struct HostedApp: Identifiable, Equatable, Sendable {
         self.entry = entry
         self.name = name
         self.pid = pid
-        self.runState = runState ?? (pid == nil ? .stopped : .background(hidden: false))
+        self.runState = runState ?? (pid == nil ? .stopped : .running)
         self.dockBadge = dockBadge
     }
 
